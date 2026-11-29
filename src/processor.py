@@ -20,7 +20,7 @@ from .scrapers.instagram_export import ExportNotFoundError, load_instagram_expor
 from .search import VaultSearch, format_search_results
 from .summarizer import Summarizer
 from . import digest, redrill, todos
-from .teach_relay import RelayError, TeachRelay, messages_for_phone
+from .teach_relay import RelayError, build_relay, messages_for_phone
 from .telegram_queue import TelegramMessage, TelegramQueue
 
 logger = logging.getLogger(__name__)
@@ -121,13 +121,7 @@ class Processor:
             books_folder=config.output_folders.books,
         )
         self.search = VaultSearch(vault_path=config.vault_path)
-        tr = config.teach_relay
-        self.teach_relay = TeachRelay(
-            config.vault_path, tmux_target=tr.tmux_target, tmux_socket=tr.tmux_socket,
-            claude_command=tr.claude_command,
-            startup_seconds=tr.startup_seconds, reply_timeout_seconds=tr.reply_timeout_seconds,
-            quiet_seconds=tr.quiet_seconds,
-        )
+        self.teach_relay = build_relay(config.vault_path, config.teach_relay)
 
     def _get_scraper(self, url: str):
         for scraper in self.scrapers:

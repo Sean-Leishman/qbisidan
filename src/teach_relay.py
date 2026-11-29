@@ -9,7 +9,13 @@ names that socket, which also overrides $TMUX, so a bot started from inside a tm
 type into, or kill, the server it was started from. To watch a lesson from the desktop:
 `tmux -L qbisidan attach -t study`.
 
-Files (data/teach_relay/, beside the hook so both find them without config):
+When the bot runs in a container it can't reach tmux or Claude, so it uses HostTeachRelay: each
+start/send/screen is a request file in the relay directory (on a volume the host shares), and
+`python -m src.teach_helper` on the host carries it out with a TeachRelay and writes the answer.
+State and replies are plain files in that same directory, so both sides read them directly.
+
+Files (data/teach_relay/ unless teach_relay.relay_dir says otherwise):
+  requests/, responses/   one JSON file per HostTeachRelay call and its answer.
   active.json   {"chat_id", "socket", "pane", "topic", "started"} while a relay is on. The hook
                 only acts for the pane named here on that server, so other Claude sessions in
                 the vault are untouched.
@@ -127,7 +133,10 @@ class TeachRelay:
             self._settle(pane, deadline, 0.6)
         elif self._command(pane) not in SHELLS:
             return pane  # already running
-        self._tmux("send-keys", "-t", pane, "-l", f"cd {shlex.quote(self.vault_path)} && {self.claude_command}")
+        # The hook finds the relay's files through this variable (they may be on a container volume).
+        self._tmux("send-keys", "-t", pane, "-l",
+                   f"export QBISIDAN_RELAY_DIR={shlex.quote(str(self.dir.resolve()))}; "
+                   f"cd {shlex.quote(self.vault_path)} && {self.claude_command}")
         self._tmux("send-keys", "-t", pane, "Enter")
         while self._command(pane) in SHELLS:
             if self._clock() >= deadline:
@@ -227,6 +236,101 @@ class TeachRelay:
             if now >= deadline:
                 return got
             self._sleep(1.5)
+
+
+def _write_json(path: Path, data: dict) -> None:
+    """Atomically, so the other side never reads half a file."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+class HostTeachRelay(TeachRelay):
+    """The bot's side when tmux and Claude are on the host and the bot is in a container:
+    start/send/screen become request files that `python -m src.teach_helper` answers."""
+
+    def _call(self, op: str, timeout: float, **args):
+        requests, responses = self.dir / "requests", self.dir / "responses"
+        requests.mkdir(parents=True, exist_ok=True)
+        responses.mkdir(parents=True, exist_ok=True)
+        name = f"{int(self._clock() * 1000)}-{os.getpid()}.json"
+        _write_json(requests / name, {"op": op, "ts": self._clock(), **args})
+        deadline = self._clock() + timeout
+        while not (responses / name).exists():
+            if self._clock() >= deadline:
+                (requests / name).unlink(missing_ok=True)  # don't let it be typed in later
+                raise RelayError("the /teach helper on the host isn't answering "
+                                 "(systemctl --user status qbisidan-teach-helper)")
+            self._sleep(0.3)
+        answer = json.loads((responses / name).read_text(encoding="utf-8"))
+        (responses / name).unlink(missing_ok=True)
+        if not answer.get("ok"):
+            raise RelayError(answer.get("error") or "the /teach helper failed")
+        return answer.get("result")
+
+    def start(self, chat_id: int, topic: str) -> None:
+        # the helper may wait startup_seconds for Claude and again for it to take the first line
+        self._call("start", 2 * self.startup_seconds + 15, chat_id=chat_id, topic=topic)
+
+    def send(self, text: str, pane: str | None = None) -> None:
+        self._call("send", 20, text=text)
+
+    def screen(self, lines: int = 30) -> str:
+        return self._call("screen", 20, lines=lines) or ""
+
+
+def serve_requests(relay: TeachRelay, max_age: float = 120, poll: float = 0.5, once: bool = False,
+                   sleep=time.sleep, clock=time.time) -> None:
+    """The host's side of HostTeachRelay: carry out each request with `relay` and answer it.
+    A request older than max_age is dropped: the bot stopped waiting, and a lesson message typed
+    in minutes late would land in the wrong place."""
+    requests, responses = relay.dir / "requests", relay.dir / "responses"
+    while True:
+        requests.mkdir(parents=True, exist_ok=True)
+        responses.mkdir(parents=True, exist_ok=True)
+        for f in sorted(requests.glob("*.json")):
+            try:
+                req = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                req = None
+            f.unlink(missing_ok=True)
+            if not isinstance(req, dict) or clock() - req.get("ts", 0) > max_age:
+                continue
+            try:
+                if req.get("op") == "start":
+                    result = relay.start(req["chat_id"], req["topic"])
+                elif req.get("op") == "send":
+                    result = relay.send(req["text"])
+                elif req.get("op") == "screen":
+                    result = relay.screen(req.get("lines", 30))
+                else:
+                    raise RelayError(f"unknown request {req.get('op')!r}")
+                answer = {"ok": True, "result": result}
+            except (RelayError, KeyError) as e:
+                answer = {"ok": False, "error": str(e)}
+            logger.info("teach helper: %s -> %s", req.get("op"), "ok" if answer["ok"] else answer["error"])
+            _write_json(responses / f.name, answer)
+        for f in responses.glob("*.json"):  # answers nobody collected
+            try:
+                if clock() - f.stat().st_mtime > 600:
+                    f.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if once:
+            return
+        sleep(poll)
+
+
+def build_relay(vault_path, cfg, backend: str | None = None, relay_dir=None) -> TeachRelay:
+    """The relay for a TeachRelayConfig. backend "tmux" drives tmux here; "host" asks the helper."""
+    backend = backend or cfg.backend
+    if backend not in ("tmux", "host"):
+        raise ValueError(f"teach_relay.backend must be 'tmux' or 'host', not {backend!r}")
+    cls = HostTeachRelay if backend == "host" else TeachRelay
+    return cls(vault_path, tmux_target=cfg.tmux_target, tmux_socket=cfg.tmux_socket,
+               claude_command=cfg.claude_command, startup_seconds=cfg.startup_seconds,
+               reply_timeout_seconds=cfg.reply_timeout_seconds, quiet_seconds=cfg.quiet_seconds,
+               relay_dir=Path(relay_dir or cfg.relay_dir or RELAY_DIR))
 
 
 def messages_for_phone(items: list[dict]) -> list[str]:

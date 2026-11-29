@@ -6,7 +6,9 @@ import sys
 from pathlib import Path
 
 from src.commands import parse_message
-from src.teach_relay import RelayError, TeachRelay, messages_for_phone
+from src.config import TeachRelayConfig
+from src.teach_relay import (HostTeachRelay, RelayError, TeachRelay, build_relay, messages_for_phone,
+                             serve_requests)
 
 HOOK = Path(__file__).resolve().parent.parent / "tools" / "teach_relay_hook.py"
 
@@ -160,6 +162,72 @@ def test_start_fails_rather_than_type_into_a_shell(tmp_path):
         raise AssertionError("started a lesson with no Claude running")
     assert clock.t >= 30 and "/teach virtual memory" not in tmux.typed()
     assert r.status() is None  # no relay left active for a lesson that never began
+
+
+def _host_pair(tmp_path, tmux, serving=True):
+    """A container-side relay and the host-side one, sharing tmp_path. The host answers whenever
+    the container side sleeps, so no threads are needed."""
+    clock = FakeClock()
+    host = _relay(tmp_path, clock, run=tmux)
+
+    def sleep(s):
+        clock.sleep(s)
+        if serving:
+            serve_requests(host, once=True, clock=clock)
+
+    return HostTeachRelay("/state/vault", relay_dir=tmp_path, sleep=sleep, clock=clock), clock
+
+
+def test_host_relay_round_trip(tmp_path):
+    tmux = FakeTmux()
+    bot, _ = _host_pair(tmp_path, tmux)
+    bot.start(7, "virtual memory")
+    assert bot.is_active_for(7) and "/teach virtual memory" in tmux.typed()
+    bot.send("1,3 · conf 70")
+    assert "1,3 · conf 70" in tmux.typed()
+    assert bot.screen().startswith("$ /teach virtual memory")
+    assert not list((tmp_path / "requests").iterdir()) and not list((tmp_path / "responses").iterdir())
+    # the host drives its own vault, and Claude is told where the relay's files are
+    start = next(t for t in tmux.typed() if "&& claude" in t)
+    assert "/state/vault" not in start and f"QBISIDAN_RELAY_DIR={tmp_path}" in start
+
+
+def test_host_relay_passes_the_helpers_error_on(tmp_path):
+    bot, _ = _host_pair(tmp_path, FakeTmux(starts=False))
+    try:
+        bot.start(7, "virtual memory")
+    except RelayError as e:
+        assert "didn't start" in str(e)
+    else:
+        raise AssertionError("no error")
+    assert bot.status() is None
+
+
+def test_host_relay_without_a_helper_times_out_and_withdraws(tmp_path):
+    bot, clock = _host_pair(tmp_path, FakeTmux(), serving=False)
+    try:
+        bot.send("hello")
+    except RelayError as e:
+        assert "helper" in str(e)
+    else:
+        raise AssertionError("no error")
+    assert clock.t >= 20 and not list((tmp_path / "requests").iterdir())
+
+
+def test_helper_drops_stale_requests(tmp_path):
+    tmux, clock = FakeTmux(), FakeClock()
+    host = _relay(tmp_path, clock, run=tmux)
+    (tmp_path / "requests").mkdir()
+    (tmp_path / "requests" / "1.json").write_text(json.dumps({"op": "send", "text": "late", "ts": 0}))
+    clock.t = 500
+    serve_requests(host, once=True, clock=clock)
+    assert tmux.calls == [] and not list((tmp_path / "requests").iterdir())
+
+
+def test_build_relay_picks_the_backend(tmp_path):
+    assert type(build_relay(tmp_path, TeachRelayConfig())) is TeachRelay
+    assert type(build_relay(tmp_path, TeachRelayConfig(backend="host"))) is HostTeachRelay
+    assert build_relay(tmp_path, TeachRelayConfig(relay_dir=str(tmp_path))).dir == tmp_path
 
 
 def test_socket_must_be_a_name(tmp_path):

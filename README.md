@@ -197,6 +197,12 @@ plain messages and voice notes go to the lesson instead of the daily note.
   running in the relay's pane, so your own sessions in the vault are unaffected. While a relay is
   on it turns pickers into numbered lists you can answer by text.
 - A reply slower than `teach_relay.reply_timeout_seconds` arrives on the next run.
+- **Bot in a container** (the homelab setup): the container has no tmux or Claude, so
+  `teach_relay.backend: "host"` (set by homelab's `sync.sh`) makes the bot leave request files in
+  `data/teach_relay/` on its state volume, and `python -m src.teach_helper --relay-dir <that
+  directory on the host>` carries them out on the host. Install the helper with
+  `make qbisidan-helper` in the homelab repo (a systemd user service; it never talks to Telegram,
+  so the container stays the only poller). Ship a new bot with `make up-qbisidan`.
 
 ## Vault Layout
 

@@ -103,6 +103,8 @@ channel_crawl:
 # .claude/settings.local.json; see README).
 teach_relay:
   tmux_target: "study:claude"     # session:window, created in the vault if missing
+  backend: "tmux"                 # "host" when the bot runs in a container (homelab's sync.sh sets it): the
+                                  # host's `python -m src.teach_helper` then does the tmux work
   tmux_socket: "qbisidan"         # the relay's own tmux server; watch with: tmux -L qbisidan attach -t study
   claude_command: "claude"        # started there when Claude isn't running
   startup_seconds: 30             # give up if Claude isn't running in the window by then

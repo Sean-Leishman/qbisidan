@@ -146,6 +146,8 @@ class TeachRelayConfig:
     """/teach on Telegram: relay a lesson to a Claude Code session in tmux (src/teach_relay.py)."""
 
     tmux_target: str = "study:claude"   # session:window; created in the vault if missing
+    backend: str = "tmux"               # "tmux": drive tmux here. "host": the bot is in a container; ask src.teach_helper
+    relay_dir: str = ""                 # state and request files; default data/teach_relay
     tmux_socket: str = "qbisidan"       # the relay's own tmux server (tmux -L), never the default one
     claude_command: str = "claude"      # how Claude is started in that window when it isn't running
     startup_seconds: float = 30         # give up if Claude isn't running in the window by then

@@ -113,30 +113,61 @@ class TeachRelay:
             self._tmux("new-window", "-d", "-t", session, "-n", window, "-c", self.vault_path)
             created = True
         pane = self._tmux("display-message", "-p", "-t", f"{session}:{window}", "#{pane_id}")
-        if self._command(pane) not in SHELLS:
-            return pane  # already running
         deadline = self._clock() + self.startup_seconds
-        if created:  # a shell that is still starting drops what is typed at it: wait for its prompt
+        failed = RelayError(
+            f"Claude didn't start in tmux window {session}:{window} within {self.startup_seconds:g}s "
+            f"(look with: tmux -L {self.socket} attach -t {session})")
+        if created:
+            # A new pane reports "tmux" until its shell has exec'd, and a shell that is still
+            # starting drops what is typed at it: wait for the shell, then for its prompt.
+            while self._command(pane) not in SHELLS:
+                if self._clock() >= deadline:
+                    raise failed
+                self._sleep(0.3)
             self._settle(pane, deadline, 0.6)
+        elif self._command(pane) not in SHELLS:
+            return pane  # already running
         self._tmux("send-keys", "-t", pane, "-l", f"cd {shlex.quote(self.vault_path)} && {self.claude_command}")
         self._tmux("send-keys", "-t", pane, "Enter")
         while self._command(pane) in SHELLS:
             if self._clock() >= deadline:
-                raise RelayError(
-                    f"Claude didn't start in tmux window {session}:{window} within {self.startup_seconds:g}s "
-                    f"(look with: tmux -L {self.socket} attach -t {session})")
+                raise failed
             self._sleep(0.3)
         self._settle(pane, deadline, 1.5)  # the process is up; give its screen time to finish drawing
+        if self._command(pane) in SHELLS:  # it started and exited again
+            raise failed
         return pane
 
     def send(self, text: str, pane: str | None = None) -> None:
         pane = pane or (self.status() or {}).get("pane")
         if not pane:
             raise RelayError("no relay is active")
-        self._tmux("set-buffer", "-b", "qbisidan-relay", "--", text)
-        self._tmux("paste-buffer", "-p", "-d", "-b", "qbisidan-relay", "-t", pane)  # -p: bracketed, so newlines don't submit early
+        self._paste(pane, text)
         self._sleep(0.3)
         self._tmux("send-keys", "-t", pane, "Enter")
+
+    def _paste(self, pane: str, text: str) -> None:
+        self._tmux("set-buffer", "-b", "qbisidan-relay", "--", text)
+        self._tmux("paste-buffer", "-p", "-d", "-b", "qbisidan-relay", "-t", pane)  # -p: bracketed, so newlines don't submit early
+
+    def _send_checked(self, pane: str, text: str) -> None:
+        """Type one short line and submit it only once it shows on the screen. Claude draws its
+        input box a moment before it reads from it, and what is pasted in that gap vanishes, so
+        the first line of a lesson is pasted again until it is seen (up to startup_seconds)."""
+        deadline = self._clock() + self.startup_seconds
+        seen = text[:30]
+        while True:
+            self._paste(pane, text)
+            self._sleep(0.5)
+            if seen in self._tmux("capture-pane", "-p", "-t", pane):
+                self._tmux("send-keys", "-t", pane, "Enter")
+                return
+            if self._clock() >= deadline:
+                raise RelayError(
+                    f"Claude isn't taking input in tmux pane {pane} "
+                    f"(look with: tmux -L {self.socket} attach)")
+            self._sleep(1.0)
+            self._tmux("send-keys", "-t", pane, "C-u")  # clear a paste that arrived late, so it isn't doubled
 
     def screen(self, lines: int = 30) -> str:
         pane = (self.status() or {}).get("pane") or self.target
@@ -154,7 +185,11 @@ class TeachRelay:
         self.active_file.write_text(json.dumps(
             {"chat_id": chat_id, "socket": self.socket, "pane": pane, "topic": topic,
              "started": self._clock()}))
-        self.send(f"/teach {topic}", pane)
+        try:
+            self._send_checked(pane, f"/teach {topic}")
+        except RelayError:
+            self.stop()  # no lesson began: don't leave this chat's messages routed to it
+            raise
 
     # ── replies ──────────────────────────────────────────────────────────────
 

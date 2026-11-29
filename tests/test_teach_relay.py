@@ -76,8 +76,9 @@ class FakeTmux:
     """Records every command. A server with no sessions; the new pane runs zsh until the Claude
     command is typed at it, then `claude` (or stays zsh when starts=False)."""
 
-    def __init__(self, starts=True):
-        self.calls, self.starts, self.running = [], starts, "zsh"
+    def __init__(self, starts=True, deaf_pastes=0):
+        self.calls, self.starts, self.running = [], starts, "tmux"  # what a pane reports at birth
+        self.deaf_pastes, self.buffer, self.screen = deaf_pastes, "", "$ "  # pastes lost before input is read
 
     def __call__(self, cmd, **kw):
         self.calls.append(cmd)
@@ -86,8 +87,19 @@ class FakeTmux:
             out = "claude"
         elif sub == "display-message":
             out = "%0" if "#{pane_id}" in cmd else self.running
+            if self.running == "tmux":
+                self.running = "zsh"  # the shell has exec'd by the next look
         elif sub == "capture-pane":
-            out = "$ "
+            out = self.screen
+        elif sub == "set-buffer":
+            self.buffer = cmd[-1]
+        elif sub == "paste-buffer":
+            if self.deaf_pastes > 0:
+                self.deaf_pastes -= 1
+            else:
+                self.screen += self.buffer
+        elif sub == "send-keys" and cmd[-1] == "C-u":
+            self.screen = "$ "
         elif sub == "send-keys" and self.starts and any("&& claude" in a for a in cmd):
             self.running = "claude"
         return subprocess.CompletedProcess(cmd, 1 if sub == "has-session" else 0, out, "")
@@ -114,6 +126,27 @@ def test_start_types_the_lesson_only_once_claude_runs(tmp_path):
     r.start(1, "virtual memory")
     typed = tmux.typed()
     assert typed.index("/teach virtual memory") > next(i for i, t in enumerate(typed) if "&& claude" in t)
+
+
+def test_start_pastes_again_until_claude_shows_the_line(tmp_path):
+    tmux = FakeTmux(deaf_pastes=2)
+    r = _relay(tmp_path, FakeClock(), run=tmux)
+    r.start(1, "virtual memory")
+    subs = [c[3] if c[-1] != "Enter" else "Enter" for c in tmux.calls]
+    assert subs.count("paste-buffer") == 3 and tmux.screen == "$ /teach virtual memory"
+    assert subs.index("Enter", len(subs) - 1) == len(subs) - 1  # submitted only after the last paste
+
+
+def test_start_gives_up_if_claude_never_takes_input(tmp_path):
+    tmux = FakeTmux(deaf_pastes=10**6)
+    r = _relay(tmp_path, FakeClock(), run=tmux, startup_seconds=10)
+    try:
+        r.start(1, "virtual memory")
+    except RelayError as e:
+        assert "isn't taking input" in str(e)
+    else:
+        raise AssertionError("claimed a lesson started")
+    assert r.status() is None
 
 
 def test_start_fails_rather_than_type_into_a_shell(tmp_path):

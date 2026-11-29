@@ -58,7 +58,9 @@ youtube:
   cookies_from_browser: ""
   # Path to a Netscape-format cookies.txt (export via a "Get cookies.txt" extension
   # while logged into YouTube). Takes precedence over cookies_from_browser.
-  cookies_file: "/home/leishmas/.cache/obsidian_helper/youtube_cookies.txt"
+  # Blank: the bot reads an unlisted playlist, which needs no cookies. Set this
+  # only to read Watch Later / Liked / private playlists.
+  cookies_file: ""
 
 instagram:
   # Path to a Netscape-format cookies.txt for reels that need a logged-in

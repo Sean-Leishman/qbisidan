@@ -129,9 +129,15 @@ class ChannelEnumerator:
             )
 
         if is_playlist and not stubs:
+            if self.cookies_file or self.cookies_from_browser:
+                raise StaleCookiesError(
+                    f"Playlist enumeration returned 0 videos for {url} — likely "
+                    "stale cookies, not an empty playlist. Re-export youtube_cookies.txt."
+                )
             raise StaleCookiesError(
-                f"Playlist enumeration returned 0 videos for {url} — likely "
-                "stale cookies, not an empty playlist. Re-export youtube_cookies.txt."
+                f"Playlist enumeration returned 0 videos for {url}. No cookies are "
+                "configured, so the playlist must be Unlisted or Public (not Private) "
+                "and contain at least one video."
             )
 
         return stubs

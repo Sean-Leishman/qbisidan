@@ -58,7 +58,7 @@ youtube:
   cookies_from_browser: ""
   # Path to a Netscape-format cookies.txt (export via a "Get cookies.txt" extension
   # while logged into YouTube). Takes precedence over cookies_from_browser.
-  cookies_file: "/home/seanleishman/.cache/obsidian_helper/youtube_cookies.txt"
+  cookies_file: "/home/leishmas/.cache/obsidian_helper/youtube_cookies.txt"
 
 instagram:
   # Path to a Netscape-format cookies.txt for reels that need a logged-in

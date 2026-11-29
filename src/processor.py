@@ -646,6 +646,13 @@ class Processor:
             stubs = [stubs[i] for i in keep_ids]
             logger.info(f"Title filter retained {len(stubs)} of {len(titles)} items")
 
+        # Drop items a previous capped run already handled BEFORE capping, so
+        # each run spends its cap on new items instead of re-walking the first N.
+        stubs = [s for s in stubs if s.video_id not in processed and s.video_id not in filtered_out]
+        if not stubs:
+            self.crawl_state.clear(state_key)
+            return ProcessingResult(url=None, success=True, message=f"Nothing new in {display_name} — all items already handled.")
+
         cap = max_items if max_items is not None else cfg.max_videos
         capped_count = 0
         if len(stubs) > cap:
@@ -793,8 +800,10 @@ class Processor:
         )
         if capped_count:
             summary += f"\nCapped at {cap} items this run — {capped_count} more remain; resume to continue."
-        # Clear state once the run completed end-to-end.
-        self.crawl_state.clear(state_key)
+        # Clear state only once every item is done; a capped run keeps it so
+        # the next run resumes where this one stopped.
+        if not capped_count:
+            self.crawl_state.clear(state_key)
         return ProcessingResult(url=None, success=True, message=summary)
 
     def run_channel_crawl(

@@ -1,9 +1,39 @@
 """YouTube video scraper - extracts metadata and transcripts."""
 import os
 import re
+import logging
 from datetime import datetime
+from typing import Iterable
 
 from .base import BaseScraper, ScrapedContent
+
+logger = logging.getLogger(__name__)
+
+
+def _stamp(seconds: float) -> str:
+    total = int(seconds)
+    h, rem = divmod(total, 3600)
+    m, sec = divmod(rem, 60)
+    return f"{h}:{m:02d}:{sec:02d}" if h else f"{m:02d}:{sec:02d}"
+
+
+def format_transcript(snippets: Iterable[tuple[float, str]], block_seconds: float = 30) -> str:
+    """(start_seconds, text) captions -> one "[MM:SS] text" line per ~block_seconds."""
+    lines: list[str] = []
+    block_start: float | None = None
+    parts: list[str] = []
+    for start, text in snippets:
+        text = " ".join(text.split())
+        if not text:
+            continue
+        if block_start is None or start - block_start >= block_seconds:
+            if parts:
+                lines.append(f"[{_stamp(block_start)}] {' '.join(parts)}")
+            block_start, parts = start, []
+        parts.append(text)
+    if parts:
+        lines.append(f"[{_stamp(block_start)}] {' '.join(parts)}")
+    return "\n".join(lines)
 
 
 class YouTubeScraper(BaseScraper):
@@ -71,31 +101,31 @@ class YouTubeScraper(BaseScraper):
             }
 
     def _get_transcript(self, video_id: str) -> str:
-        """Get video transcript using youtube-transcript-api."""
+        """The transcript as timestamped lines ("[MM:SS] ..."), or "" if there is none.
+
+        Uses the youtube-transcript-api 1.x instance API (the old static get_transcript is
+        gone). Prefers the configured languages; otherwise takes whatever track exists,
+        manual before auto-generated. Lines are grouped into ~30s blocks so the summariser
+        can anchor real segment timestamps without a timestamp on every caption.
+        """
         try:
-            from youtube_transcript_api import YouTubeTranscriptApi
+            from youtube_transcript_api import NoTranscriptFound, YouTubeTranscriptApi
 
-            # Try to get transcript in preferred languages
-            for lang in self.transcript_languages:
-                try:
-                    transcript = YouTubeTranscriptApi.get_transcript(
-                        video_id, languages=[lang]
-                    )
-                    return " ".join(entry["text"] for entry in transcript)
-                except Exception:
-                    continue
-
-            # Fall back to any available transcript
+            api = YouTubeTranscriptApi()
             try:
-                transcript = YouTubeTranscriptApi.get_transcript(video_id)
-                return " ".join(entry["text"] for entry in transcript)
-            except Exception:
-                pass
-
+                fetched = api.fetch(video_id, languages=self.transcript_languages)
+            except NoTranscriptFound:
+                tracks = list(api.list(video_id))
+                if not tracks:
+                    return ""
+                tracks.sort(key=lambda t: t.is_generated)  # manual first
+                fetched = tracks[0].fetch()
+            return format_transcript((s.start, s.text) for s in fetched)
         except Exception as e:
-            print(f"Error getting YouTube transcript: {e}")
-
-        return ""
+            # No captions, disabled, private, or YouTube blocking this IP: summarise from
+            # the description instead, but say so in the log.
+            logger.warning(f"No transcript for {video_id}: {type(e).__name__}: {str(e).splitlines()[0] if str(e) else ''}")
+            return ""
 
     def scrape(self, url: str) -> ScrapedContent:
         """Scrape YouTube video metadata and transcript."""

@@ -54,7 +54,8 @@ Rules:
 - If the answer, finding, or recommendation is clear, lead with it
 - Include brief reasoning where relevant ("X leads to Y because...")
 - Avoid vague advice like "be consistent" unless it comes with a concrete mechanism
-- If the transcript includes timestamps, use them to anchor each segment; the last segment must end at or near the video's total duration
+- The transcript lines start with real timestamps ([MM:SS] or [H:MM:SS]): take segment ranges from them, never invent them; the last segment must end at or near the video's duration
+- If there is no transcript, work from the title and description, and leave the timestamp range out of each segment title rather than guess one
 
 ## 3. Actionable Insights
 Concrete actions, habits, or strategies derived from the video.
@@ -71,6 +72,7 @@ Style Guidelines:
 
 Video Title: {title}
 Channel: {author}
+Duration: {duration}
 Description: {description}
 {user_notes_section}
 {existing_notes_section}
@@ -187,7 +189,11 @@ mentioned_sources:
         self.routing_categories = routing_categories or ["Other"]
         self.existing_notes = existing_notes or []
 
-    def _truncate_content(self, content: str, max_chars: int = 50000) -> tuple[str, bool]:
+    # ~75k tokens: about 5 hours of speech. Fits every configured provider's context
+    # (Groq's gpt-oss-120b is the smallest at 131k) with room for the prompt and the answer.
+    MAX_CONTENT_CHARS = 300_000
+
+    def _truncate_content(self, content: str, max_chars: int = MAX_CONTENT_CHARS) -> tuple[str, bool]:
         if len(content) <= max_chars:
             return content, False
         return content[:max_chars] + "\n\n[Content truncated...]", True
@@ -267,11 +273,19 @@ mentioned_sources:
 
         truncated_content, was_truncated = self._truncate_content(scraped.content or "")
 
+        duration = (scraped.extra or {}).get("duration")
+        if isinstance(duration, (int, float)) and duration > 0:
+            h, rem = divmod(int(duration), 3600)
+            duration_text = f"{h}:{rem // 60:02d}:{rem % 60:02d}" if h else f"{rem // 60}:{rem % 60:02d}"
+        else:
+            duration_text = "unknown"
+
         prompt = prompt_template.format(
+            duration=duration_text,
             title=scraped.title or "Unknown",
             author=scraped.author or "Unknown",
             description=scraped.description or "",
-            content=truncated_content,
+            content=truncated_content or "(no transcript available)",
             user_notes_section=user_notes_section,
             existing_notes_section=self._build_existing_notes_section(),
             structured_extraction_prompt=structured_prompt,

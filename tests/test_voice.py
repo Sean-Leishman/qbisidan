@@ -42,6 +42,8 @@ def processor(tmp_path, transcript="", error=None):
     p.telegram = MagicMock()
     p.telegram.download_file.return_value = b"OGG"
     p.vault_writer = VaultWriter(vault_path=tmp_path)
+    p.teach_relay = MagicMock()
+    p.teach_relay.is_active_for.return_value = False
 
     class Transcriber:
         def __init__(self, *a): pass

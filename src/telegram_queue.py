@@ -326,6 +326,17 @@ class TelegramQueue:
             print(f"Error sending Telegram notification: {self._err(e)}")
             return False
 
+    def send_plain(self, chat_id: int, text: str) -> bool:
+        """Send text with no parse mode: Claude's markdown would trip Telegram's parser."""
+        try:
+            response = requests.post(f"{self.base_url}/sendMessage",
+                                     json={"chat_id": chat_id, "text": text}, timeout=10)
+            response.raise_for_status()
+            return True
+        except requests.RequestException as e:
+            logger.error(f"Error sending Telegram message: {self._err(e)}")
+            return False
+
     def send_message_get_id(self, chat_id: int, text: str) -> int | None:
         """Send a message and return its message_id (for later edits). None on failure."""
         try:

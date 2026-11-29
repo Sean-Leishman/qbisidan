@@ -1,4 +1,4 @@
-vault_path: "/home/seanleishman/Projects/Nordorn"
+vault_path: "/home/leishmas/Projects/Nordorn"
 
 telegram:
   bot_token: "${TELEGRAM_BOT_TOKEN}"
@@ -97,6 +97,17 @@ channel_crawl:
   transcript_filter_chars: 1500   # chars of desc+transcript used in stage-2 filter
   state_file: "data/crawl_state.json"
   manifest_timeout_seconds: 120   # how long the Telegram model-choice manifest waits for Start/Cancel
+
+# /teach on Telegram: a lesson with Claude Code in tmux. Messages are typed into the window,
+# replies come back through tools/teach_relay_hook.py (install it in the vault's
+# .claude/settings.local.json; see README).
+teach_relay:
+  tmux_target: "study:claude"     # session:window, created in the vault if missing
+  tmux_socket: "qbisidan"         # the relay's own tmux server; watch with: tmux -L qbisidan attach -t study
+  claude_command: "claude"        # started there when Claude isn't running
+  startup_seconds: 30             # give up if Claude isn't running in the window by then
+  reply_timeout_seconds: 300      # one message waits this long for Claude's reply
+  quiet_seconds: 6                # a reply is complete after this long with nothing new
 
 # Places map (python main.py --places): saved venues grouped and mapped.
 places:

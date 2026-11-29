@@ -24,6 +24,7 @@ BOT_COMMANDS: list[tuple[str, str]] = [
     ("triage", "Sort Inbox"),
     ("digest", "This week's digest"),
     ("drill", "Re-drill due lesson gaps"),
+    ("teach", "<topic> to start a lesson with Claude; stop / screen"),
     ("crawl", "Bookmark a channel's videos"),
     ("backfill", "Ingest a saved history or playlist"),
     ("status", "Today's capture summary"),
@@ -199,6 +200,7 @@ def parse_message(text: str, reply_to_text: str | None = None) -> ParsedCommand:
         triage          — /triage            → step through Inbox + last week's leftovers
         digest          — /digest            → write this ISO week's digest (04 Indexes/Digests)
         drill           — /drill             → spaced re-drill of due lesson gaps, one card at a time
+        teach           — /teach <topic>     → relay a /teach lesson to Claude in tmux (stop | screen)
         read            — /read              → 08 Trackers/To Be Read.md
         watch           — /watch             → 08 Trackers/To Be Watched.md
         fleeting_note   — /note              → 01 Fleeting Notes/<auto-title>.md
@@ -236,6 +238,8 @@ def parse_message(text: str, reply_to_text: str | None = None) -> ParsedCommand:
         return ParsedCommand(command_type="triage", text="")
     if re.match(r"/drill\b", text, re.IGNORECASE):
         return ParsedCommand(command_type="drill", text="")
+    if re.match(r"/teach\b", text, re.IGNORECASE):
+        return ParsedCommand(command_type="teach", text=text[6:].strip())
 
     # /ai [claude:|chatgpt:|...] <pasted answer> — ahead of the reply and URL checks: pasted
     # answers are full of links, and the whole paste is the content.

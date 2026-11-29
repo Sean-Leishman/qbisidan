@@ -20,6 +20,7 @@ from .scrapers.instagram_export import ExportNotFoundError, load_instagram_expor
 from .search import VaultSearch, format_search_results
 from .summarizer import Summarizer
 from . import digest, redrill, todos
+from .teach_relay import RelayError, TeachRelay, messages_for_phone
 from .telegram_queue import TelegramMessage, TelegramQueue
 
 logger = logging.getLogger(__name__)
@@ -120,6 +121,13 @@ class Processor:
             books_folder=config.output_folders.books,
         )
         self.search = VaultSearch(vault_path=config.vault_path)
+        tr = config.teach_relay
+        self.teach_relay = TeachRelay(
+            config.vault_path, tmux_target=tr.tmux_target, tmux_socket=tr.tmux_socket,
+            claude_command=tr.claude_command,
+            startup_seconds=tr.startup_seconds, reply_timeout_seconds=tr.reply_timeout_seconds,
+            quiet_seconds=tr.quiet_seconds,
+        )
 
     def _get_scraper(self, url: str):
         for scraper in self.scrapers:
@@ -159,6 +167,8 @@ class Processor:
         "`/triage` — sort Inbox (also every Sunday 18:00)\n"
         "`/digest` — this week's digest (also every Sunday 18:00, monthly on the 1st)\n"
         "`/drill` — re-drill due lesson gaps (nudge from 19:00 when any are due)\n"
+        "`/teach <topic>` — a lesson with Claude; your messages go to it until `/teach stop`\n"
+        "`/teach screen` — the bottom of Claude's terminal (answer a prompt with its number)\n"
         "`/note <text>` — new Fleeting Note\n"
         "`/note <url>` — raw link, no AI\n"
         "`/ai [claude:|chatgpt:] <pasted answer>` — 02 Sources/AI (one message, max 4096 chars)\n"
@@ -1360,6 +1370,63 @@ class Processor:
             lines.append("No Base Note yet: " + ", ".join(f"{stem} ({age} d)" for stem, age in missing))
         self.telegram.send_notification(self.config.telegram.allowed_chat_ids[0], "\n".join(lines))
 
+    # ── /teach relay ───────────────────────────────────────────────────────────
+
+    def _deliver_teach_replies(self, items: list[dict]) -> int:
+        status = self.teach_relay.status()
+        if not items or not status:
+            return 0
+        texts = messages_for_phone(items)
+        for text in texts:
+            self.telegram.send_plain(status["chat_id"], text)
+        return len(texts)
+
+    def _relay_to_claude(self, chat_id: int, text: str) -> ProcessingResult:
+        """Type text into the Claude pane, then send its reply back (or say it's still coming)."""
+        try:
+            self.teach_relay.send(text)
+        except RelayError as e:
+            return ProcessingResult(url=None, success=False, error=f"couldn't reach Claude: {e}")
+        if not self._deliver_teach_replies(self.teach_relay.wait()):
+            self.telegram.send_plain(chat_id, "Claude is still working. Its reply comes on the next run; "
+                                              "/teach screen shows the terminal.")
+        return ProcessingResult(url=None, success=True)
+
+    def _process_teach(self, cmd: ParsedCommand, message: TelegramMessage) -> ProcessingResult:
+        """/teach <topic> starts a lesson in the Claude tmux window and relays this chat to it;
+        /teach stop ends the relay (Claude keeps running); /teach screen shows the terminal."""
+        arg = cmd.text.strip()
+        status = self.teach_relay.status()
+        if not arg:
+            if status:
+                return ProcessingResult(url=None, success=True, message=(
+                    f"Relaying to Claude: _{_md(status.get('topic') or '')}_. Plain messages and voice "
+                    "notes go to the lesson; `/teach stop` ends it."))
+            return ProcessingResult(url=None, success=True, message=(
+                "`/teach <topic>` starts a lesson with Claude (also `/teach redrill`, "
+                "`/teach pattern <name>`). Your messages go to it until `/teach stop`."))
+        if arg.lower() in {"stop", "off", "end"}:
+            self.teach_relay.stop()
+            return ProcessingResult(url=None, success=True, message=(
+                "Relay off. Messages go to the vault again; the Claude session stays open in tmux."))
+        if arg.lower() == "screen":
+            try:
+                screen = self.teach_relay.screen()
+            except RelayError as e:
+                return ProcessingResult(url=None, success=False, error=str(e))
+            self.telegram.send_plain(message.chat_id, screen or "(empty screen)")
+            return ProcessingResult(url=None, success=True)
+        try:
+            self.teach_relay.start(message.chat_id, arg)
+        except RelayError as e:
+            return ProcessingResult(url=None, success=False, error=f"couldn't start Claude: {e}")
+        self.telegram.send_plain(message.chat_id, f"Started /teach {arg}. Plain messages and voice notes now "
+                                                  "go to the lesson until /teach stop.")
+        if not self._deliver_teach_replies(self.teach_relay.wait()):
+            self.telegram.send_plain(message.chat_id, "Claude is still starting up. Its first question comes "
+                                                      "on the next run; /teach screen shows the terminal.")
+        return ProcessingResult(url=None, success=True)
+
     # ── Main entry points ──────────────────────────────────────────────────────
 
     _HANDLERS = {
@@ -1371,6 +1438,7 @@ class Processor:
         "triage": "_process_triage",
         "digest": "_process_digest",
         "drill": "_process_drill",
+        "teach": "_process_teach",
         "url": "_process_url",
         "todo_inbox": "_process_todo_inbox",
         "todo_deadline": "_process_todo_deadline",
@@ -1412,6 +1480,10 @@ class Processor:
         elif message.audio_file_id:
             logger.info("Routing audio → voice")
             result = self._process_voice(message)
+        elif (message.text and not message.text.lstrip().startswith("/")
+              and self.teach_relay.is_active_for(message.chat_id)):
+            logger.info("Routing text → teach relay")
+            result = self._relay_to_claude(message.chat_id, message.text)
         else:
             cmd = parse_message(message.text, message.reply_to_text)
             logger.info(f"Routing '{message.text[:60]}' → {cmd.command_type}")
@@ -1478,6 +1550,9 @@ class Processor:
         if not transcript:
             return ProcessingResult(url=None, success=False, error="no speech in that voice note")
 
+        if self.teach_relay.is_active_for(message.chat_id):  # an answer spoken to the lesson
+            return self._relay_to_claude(message.chat_id, transcript)
+
         todo = re.match(r"to[\s-]?do\b[\s.,:;!-]*(\S.*)", transcript, re.IGNORECASE)
         if todo:
             cmd = parse_message(f"/todo 🎙 {todo.group(1)}")
@@ -1524,6 +1599,10 @@ class Processor:
             self._maybe_redrill_nudge()
         except Exception:
             logger.exception("Re-drill nudge failed")  # never let it block message processing
+        try:
+            self._deliver_teach_replies(self.teach_relay.take())  # replies that outlasted their wait
+        except Exception:
+            logger.exception("Delivering teach replies failed")
 
         if not messages:
             logger.info("No pending messages to process")

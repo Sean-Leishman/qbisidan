@@ -142,6 +142,18 @@ class VaultWriterConfig:
 
 
 @dataclass
+class TeachRelayConfig:
+    """/teach on Telegram: relay a lesson to a Claude Code session in tmux (src/teach_relay.py)."""
+
+    tmux_target: str = "study:claude"   # session:window; created in the vault if missing
+    tmux_socket: str = "qbisidan"       # the relay's own tmux server (tmux -L), never the default one
+    claude_command: str = "claude"      # how Claude is started in that window when it isn't running
+    startup_seconds: float = 30         # give up if Claude isn't running in the window by then
+    reply_timeout_seconds: float = 300  # how long one message waits for Claude's reply
+    quiet_seconds: float = 6            # reply is complete once nothing new arrives for this long
+
+
+@dataclass
 class ChannelCrawlConfig:
     """Configuration for /crawl <channel_url> command."""
 
@@ -177,6 +189,7 @@ class Config:
     interests: InterestsConfig = field(default_factory=InterestsConfig)
     places: PlacesConfig = field(default_factory=PlacesConfig)
     backfill: BackfillConfig = field(default_factory=BackfillConfig)
+    teach_relay: TeachRelayConfig = field(default_factory=TeachRelayConfig)
     routing_categories: list[RoutingCategory] = field(default_factory=list)
 
     def get_routing_category_names(self) -> list[str]:
@@ -263,6 +276,10 @@ class Config:
             backfill=BackfillConfig(
                 max_items=data.get("backfill", {}).get("max_items", 50),
             ),
+            teach_relay=TeachRelayConfig(**{
+                k: v for k, v in (data.get("teach_relay") or {}).items()
+                if k in TeachRelayConfig.__dataclass_fields__
+            }),
             routing_categories=[
                 RoutingCategory(name=cat["name"], folder=cat["folder"])
                 for cat in data.get("routing_categories", [{"name": "Other", "folder": "02 Sources/Articles"}])

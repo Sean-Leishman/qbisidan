@@ -58,6 +58,7 @@ python main.py --test URL    # test with a specific URL
 | `/watch <url or title>` | `08 Trackers/To Be Watched.md` | Video / film watch list |
 | `/note <text>` | `01 Fleeting Notes/<auto-title>.md` | Research capture, new file |
 | `/note <url>` | `01 Fleeting Notes/<auto-title>.md` | Raw link, no AI processing |
+| `/teach <topic>` | Claude Code in tmux | A `/teach` lesson from the phone; `/teach stop`, `/teach screen` |
 | `/daily <text>` | `06 Daily Notes/<today>.md` → `### Notes` | |
 | `/daily task <text>` | `06 Daily Notes/<today>.md` → `### Tasks` | Checkbox |
 | `/project <name> todo <text>` | `07 Projects/<name>/Todo.md` | |
@@ -178,6 +179,24 @@ You:  /event Team sync tomorrow 10am
 ```
 
 ---
+
+## Teach relay (`/teach`)
+
+`/teach <topic>` runs your Claude Code `/teach` skill from Telegram. The bot starts Claude in
+the vault inside its **own** tmux server (`tmux -L qbisidan`, window `study:claude`, never your
+default tmux server), types `/teach <topic>`, and sends Claude's reply back. Until `/teach stop`,
+plain messages and voice notes go to the lesson instead of the daily note.
+
+- Watch or take over at the desk: `tmux -L qbisidan attach -t study`.
+- `/teach screen` sends the bottom of Claude's terminal; answer a permission prompt by sending
+  its number.
+- Replies come back through `tools/teach_relay_hook.py`, a Claude Code hook in the vault's
+  `.claude/settings.local.json` for `UserPromptSubmit`, `PreToolUse` (matcher
+  `AskUserQuestion`), `Stop` and `Notification`, each running
+  `python3 <repo>/tools/teach_relay_hook.py`. It does nothing unless a relay is on and Claude is
+  running in the relay's pane, so your own sessions in the vault are unaffected. While a relay is
+  on it turns pickers into numbered lists you can answer by text.
+- A reply slower than `teach_relay.reply_timeout_seconds` arrives on the next run.
 
 ## Vault Layout
 

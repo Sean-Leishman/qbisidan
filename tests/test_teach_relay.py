@@ -1,0 +1,196 @@
+"""The /teach relay: parsing, outbox handling, the wait loop, and the Claude Code hook."""
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from src.commands import parse_message
+from src.teach_relay import RelayError, TeachRelay, messages_for_phone
+
+HOOK = Path(__file__).resolve().parent.parent / "tools" / "teach_relay_hook.py"
+
+
+def test_parse_teach():
+    assert parse_message("/teach virtual memory").command_type == "teach"
+    assert parse_message("/teach virtual memory").text == "virtual memory"
+    assert parse_message("/teach").text == ""
+    assert parse_message("/teacher").command_type != "teach"
+
+
+def test_messages_for_phone_drops_repeats_and_splits():
+    items = [{"text": "Part one."}, {"text": "Part one.\n\nPart two?"}, {"text": "  "}]
+    assert messages_for_phone(items) == ["Part one.\n\nPart two?"]
+    long = "\n".join(["x" * 100] * 90)  # ~9 kB
+    parts = messages_for_phone([{"text": long}])
+    assert all(len(p) <= 4000 for p in parts) and "".join(parts).count("x") == long.count("x")
+
+
+class FakeClock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+def _relay(tmp_path, clock, **kw):
+    return TeachRelay(tmp_path, relay_dir=tmp_path, sleep=clock.sleep, clock=clock, **kw)
+
+
+def test_take_empties_the_outbox(tmp_path):
+    r = _relay(tmp_path, FakeClock())
+    r.outbox.write_text(json.dumps({"kind": "reply", "text": "hi"}) + "\nnot json\n")
+    assert [i["text"] for i in r.take()] == ["hi"]
+    assert r.take() == []
+
+
+def test_wait_returns_after_quiet_period(tmp_path):
+    clock = FakeClock()
+    r = _relay(tmp_path, clock, quiet_seconds=6, reply_timeout_seconds=300)
+    r.outbox.write_text(json.dumps({"text": "first"}) + "\n")
+    assert [i["text"] for i in r.wait()] == ["first"]
+    assert clock.t >= 6
+
+
+def test_wait_times_out_empty(tmp_path):
+    clock = FakeClock()
+    r = _relay(tmp_path, clock, reply_timeout_seconds=30)
+    assert r.wait() == []
+    assert clock.t >= 30
+
+
+def test_active_is_per_chat(tmp_path):
+    r = _relay(tmp_path, FakeClock())
+    assert not r.is_active_for(1)
+    r.active_file.write_text(json.dumps({"chat_id": 1, "pane": "%3"}))
+    assert r.is_active_for(1) and not r.is_active_for(2)
+    r.stop()
+    assert r.status() is None
+
+
+class FakeTmux:
+    """Records every command. A server with no sessions; the new pane runs zsh until the Claude
+    command is typed at it, then `claude` (or stays zsh when starts=False)."""
+
+    def __init__(self, starts=True):
+        self.calls, self.starts, self.running = [], starts, "zsh"
+
+    def __call__(self, cmd, **kw):
+        self.calls.append(cmd)
+        sub, out = cmd[3], ""
+        if sub == "list-windows":
+            out = "claude"
+        elif sub == "display-message":
+            out = "%0" if "#{pane_id}" in cmd else self.running
+        elif sub == "capture-pane":
+            out = "$ "
+        elif sub == "send-keys" and self.starts and any("&& claude" in a for a in cmd):
+            self.running = "claude"
+        return subprocess.CompletedProcess(cmd, 1 if sub == "has-session" else 0, out, "")
+
+    def typed(self):
+        return [c[-1] for c in self.calls if c[3] in ("send-keys", "set-buffer")]
+
+
+def test_every_tmux_call_names_the_relay_socket(tmp_path, monkeypatch):
+    # $TMUX is what sent the first live test to the user's own server: -L must be on every call.
+    monkeypatch.setenv("TMUX", "/tmp/tmux-1000/default,1,0")
+    tmux = FakeTmux()
+    r = _relay(tmp_path, FakeClock(), run=tmux, tmux_socket="relaytest")
+    r.start(1, "virtual memory")
+    r.screen()
+    assert tmux.calls and all(c[:3] == ["tmux", "-L", "relaytest"] for c in tmux.calls)
+    assert {"new-session", "paste-buffer", "capture-pane"} <= {c[3] for c in tmux.calls}
+    assert r.status()["socket"] == "relaytest" and r.status()["pane"] == "%0"
+
+
+def test_start_types_the_lesson_only_once_claude_runs(tmp_path):
+    tmux = FakeTmux()
+    r = _relay(tmp_path, FakeClock(), run=tmux)
+    r.start(1, "virtual memory")
+    typed = tmux.typed()
+    assert typed.index("/teach virtual memory") > next(i for i, t in enumerate(typed) if "&& claude" in t)
+
+
+def test_start_fails_rather_than_type_into_a_shell(tmp_path):
+    tmux, clock = FakeTmux(starts=False), FakeClock()
+    r = _relay(tmp_path, clock, run=tmux, startup_seconds=30)
+    try:
+        r.start(1, "virtual memory")
+    except RelayError as e:
+        assert "didn't start" in str(e)
+    else:
+        raise AssertionError("started a lesson with no Claude running")
+    assert clock.t >= 30 and "/teach virtual memory" not in tmux.typed()
+    assert r.status() is None  # no relay left active for a lesson that never began
+
+
+def test_socket_must_be_a_name(tmp_path):
+    for bad in ("", "/tmp/tmux-1000/default"):
+        try:
+            _relay(tmp_path, FakeClock(), tmux_socket=bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {bad!r}")
+
+
+def _hook(tmp_path, event, pane="%3", tmux="/tmp/tmux-1000/qbisidan,1,0"):
+    env = {**os.environ, "QBISIDAN_RELAY_DIR": str(tmp_path), "TMUX_PANE": pane, "TMUX": tmux}
+    out = subprocess.run([sys.executable, str(HOOK)], input=json.dumps(event), env=env,
+                         capture_output=True, text=True, timeout=10)
+    assert out.returncode == 0
+    return out.stdout
+
+
+def _outbox(tmp_path):
+    f = tmp_path / "outbox.jsonl"
+    return [json.loads(l) for l in f.read_text().splitlines()] if f.exists() else []
+
+
+def test_hook_is_silent_without_a_relay(tmp_path):
+    assert _hook(tmp_path, {"hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion"}) == ""
+    _hook(tmp_path, {"hook_event_name": "Stop", "last_assistant_message": "hi"})
+    assert _outbox(tmp_path) == []
+
+
+def test_hook_ignores_other_panes(tmp_path):
+    (tmp_path / "active.json").write_text(json.dumps({"chat_id": 1, "pane": "%3"}))
+    _hook(tmp_path, {"hook_event_name": "Stop", "last_assistant_message": "hi"}, pane="%9")
+    assert _outbox(tmp_path) == []
+
+
+def test_hook_ignores_the_same_pane_id_on_another_server(tmp_path):
+    (tmp_path / "active.json").write_text(json.dumps({"chat_id": 1, "socket": "qbisidan", "pane": "%3"}))
+    _hook(tmp_path, {"hook_event_name": "Stop", "last_assistant_message": "hi"}, tmux="/tmp/tmux-1000/default,1,0")
+    assert _outbox(tmp_path) == []
+
+
+def test_hook_relays_while_active(tmp_path):
+    (tmp_path / "active.json").write_text(json.dumps({"chat_id": 1, "socket": "qbisidan", "pane": "%3"}))
+    deny = json.loads(_hook(tmp_path, {"hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion"}))
+    assert deny["hookSpecificOutput"]["permissionDecision"] == "deny"
+    ctx = json.loads(_hook(tmp_path, {"hook_event_name": "UserPromptSubmit", "prompt": "1,3"}))
+    assert "phone" in ctx["hookSpecificOutput"]["additionalContext"]
+    _hook(tmp_path, {"hook_event_name": "Stop", "last_assistant_message": "Which are true?"})
+    _hook(tmp_path, {"hook_event_name": "Notification", "message": "Claude is waiting for your input"})
+    assert [i["text"] for i in _outbox(tmp_path)] == ["Which are true?"]
+
+
+def test_hook_reads_transcript_when_no_last_message(tmp_path):
+    (tmp_path / "active.json").write_text(json.dumps({"chat_id": 1, "pane": "%3"}))
+    rows = [
+        {"type": "user", "message": {"content": "old prompt"}},
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "old reply"}]}},
+        {"type": "user", "message": {"content": "1,3 · conf 70"}},
+        {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read"}]}},
+        {"type": "user", "message": {"content": [{"type": "tool_result", "content": "..."}]}},
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "Right on 1."}]}},
+    ]
+    transcript = tmp_path / "t.jsonl"
+    transcript.write_text("\n".join(json.dumps(r) for r in rows))
+    _hook(tmp_path, {"hook_event_name": "Stop", "transcript_path": str(transcript)})
+    assert [i["text"] for i in _outbox(tmp_path)] == ["Right on 1."]

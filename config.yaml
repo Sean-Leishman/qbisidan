@@ -7,7 +7,7 @@ telegram:
   send_notifications: true
 
 ai:
-  provider: "gemini"  # "groq", "gemini", or "anthropic"
+  provider: "anthropic"  # "groq", "gemini", or "anthropic". Reels, voice notes and screenshots use Gemini regardless.
 
   # Groq (free tier - recommended)
   groq_api_key: "${GROQ_API_KEY}"

@@ -87,15 +87,42 @@ class BaseAgent:
             logger.error(f"Gemini API error: {e}")
             raise
 
+    # Current Claude models always think first, and thinking counts against max_tokens, so a
+    # budget sized for the answer alone (8192 for summaries, 512 for the filters) can be spent
+    # before the answer starts. Streaming keeps the larger ceiling clear of request timeouts;
+    # only tokens actually produced are billed.
+    ANTHROPIC_THINKING_HEADROOM = 16_000
+
+    def _anthropic_effort(self) -> str:
+        """A subclass can set EFFORT; one that turned Gemini thinking off is mechanical work."""
+        effort = getattr(self, "EFFORT", None)
+        if effort:
+            return effort
+        return "low" if getattr(self, "THINKING_BUDGET", None) == 0 else "high"
+
     def _call_anthropic(self, prompt: str) -> str:
         try:
-            message = self.client.messages.create(
+            # fallbacks "default": if a safety classifier declines (a false positive on a
+            # security or biology video, say), the API reruns the request on Anthropic's
+            # recommended fallback model instead of returning a refusal. The pinned SDK has no
+            # `fallbacks` argument yet, so it goes in extra_body. No temperature: current
+            # Claude models reject non-default sampling parameters.
+            with self.client.beta.messages.stream(
                 model=self.model,
-                max_tokens=self.max_tokens,
+                max_tokens=self.max_tokens + self.ANTHROPIC_THINKING_HEADROOM,
                 messages=[{"role": "user", "content": prompt}],
-            )
-            # Current Claude models return thinking blocks before text; pick the text block.
-            return next(b.text for b in message.content if b.type == "text")
+                output_config={"effort": self._anthropic_effort()},
+                betas=["server-side-fallback-2026-07-01"],
+                extra_body={"fallbacks": "default"},
+            ) as stream:
+                message = stream.get_final_message()
+            if message.stop_reason == "refusal":
+                raise RuntimeError(f"Claude declined the request ({getattr(message, 'stop_details', None)})")
+            # Thinking (and any fallback marker) blocks come before the text; keep only text.
+            text = "".join(b.text for b in message.content if b.type == "text")
+            if message.stop_reason == "max_tokens":
+                logger.warning(f"Claude hit max_tokens; the answer is cut off ({len(text)} chars)")
+            return text
         except Exception as e:
             logger.error(f"Anthropic API error: {e}")
             raise

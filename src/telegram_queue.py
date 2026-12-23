@@ -11,6 +11,8 @@ logger = logging.getLogger(__name__)
 
 import requests
 
+from .web_chat import WEB_CHAT_ID, WebChat
+
 logger = logging.getLogger(__name__)
 
 
@@ -49,6 +51,8 @@ class TelegramQueue:
         self.base_url = f"https://api.telegram.org/bot{bot_token}"
         self.state_file = Path(state_file)
         self.last_update_id = self._load_last_update_id()
+        # The chat window at bot.<domain>: replies to WEB_CHAT_ID go there, not to Telegram.
+        self.web = WebChat(self.state_file.parent / "web_chat")
 
     def _load_state(self) -> dict:
         if self.state_file.exists():
@@ -170,7 +174,7 @@ class TelegramQueue:
         Also returns any messages wait_for_callback buffered while it was
         blocked waiting on a button tap.
         """
-        messages = self._take_buffered()
+        messages = self._take_buffered() + [self._from_web(e) for e in self.web.take()]
 
         try:
             response = requests.get(
@@ -230,6 +234,12 @@ class TelegramQueue:
         chat = (first_update.get("message") or {}).get("chat", {}).get("id")
         for chat_id in [chat] if chat in self.allowed_chat_ids else self.allowed_chat_ids[:1]:
             self.send_notification(chat_id, text)
+
+    @staticmethod
+    def _from_web(entry: dict) -> TelegramMessage:
+        return TelegramMessage(update_id=0, message_id=entry["message_id"], chat_id=WEB_CHAT_ID,
+                               text=entry.get("text", ""), date=entry.get("at", 0),
+                               callback_data=entry.get("data"))
 
     def _parse_callback(self, update: dict) -> "TelegramMessage | None":
         cq = update["callback_query"]
@@ -305,6 +315,8 @@ class TelegramQueue:
 
     def send_notification(self, chat_id: int, text: str) -> bool:
         """Send a notification message back to the user."""
+        if chat_id == WEB_CHAT_ID:
+            return bool(self.web.post(text))
         logger.info(f"Notification → {chat_id}: {text.splitlines()[0][:120] if text else ''}"
                     + (f" (+{len(text.splitlines()) - 1} lines)" if text and len(text.splitlines()) > 1 else ""))
         try:
@@ -328,6 +340,8 @@ class TelegramQueue:
 
     def send_plain(self, chat_id: int, text: str) -> bool:
         """Send text with no parse mode: Claude's markdown would trip Telegram's parser."""
+        if chat_id == WEB_CHAT_ID:
+            return bool(self.web.post(text))
         try:
             response = requests.post(f"{self.base_url}/sendMessage",
                                      json={"chat_id": chat_id, "text": text}, timeout=10)
@@ -339,6 +353,8 @@ class TelegramQueue:
 
     def send_message_get_id(self, chat_id: int, text: str) -> int | None:
         """Send a message and return its message_id (for later edits). None on failure."""
+        if chat_id == WEB_CHAT_ID:
+            return self.web.post(text)
         try:
             response = requests.post(
                 f"{self.base_url}/sendMessage",
@@ -354,6 +370,8 @@ class TelegramQueue:
     def edit_message(self, chat_id: int, message_id: int, text: str,
                      keyboard: list[list[dict]] | None = None) -> bool:
         """Edit an existing bot message in-place (progress bars; todo cards, with their buttons)."""
+        if chat_id == WEB_CHAT_ID:  # editMessageText without reply_markup drops the buttons
+            return self.web.edit(message_id, text, keyboard if keyboard is not None else [])
         body = {"chat_id": chat_id, "message_id": message_id, "text": text, "parse_mode": "Markdown"}
         if keyboard is not None:
             body["reply_markup"] = {"inline_keyboard": keyboard}
@@ -372,6 +390,8 @@ class TelegramQueue:
 
     def send_buttons(self, chat_id: int, text: str, keyboard: list[list[dict]]) -> int | None:
         """Send a message with an inline keyboard. Returns message_id, or None on failure."""
+        if chat_id == WEB_CHAT_ID:
+            return self.web.post(text, keyboard)
         try:
             response = requests.post(
                 f"{self.base_url}/sendMessage",
@@ -391,6 +411,8 @@ class TelegramQueue:
 
     def edit_message_reply_markup(self, chat_id: int, message_id: int, keyboard: list[list[dict]]) -> bool:
         """Redraw a message's inline keyboard in place (after a button tap)."""
+        if chat_id == WEB_CHAT_ID:
+            return self.web.edit(message_id, keyboard=keyboard)
         try:
             response = requests.post(
                 f"{self.base_url}/editMessageReplyMarkup",
@@ -442,6 +464,9 @@ class TelegramQueue:
         — a button tap must never eat a message the user sent in the meantime.
         """
         deadline = time.monotonic() + timeout
+        if chat_id == WEB_CHAT_ID:
+            yield from self._wait_for_web_callback(message_id, deadline)
+            return
         poll_timeout = 2  # short long-poll so we can keep rechecking the deadline
 
         while time.monotonic() < deadline:
@@ -483,6 +508,18 @@ class TelegramQueue:
 
             for data in callbacks:
                 yield data
+
+    def _wait_for_web_callback(self, message_id: int, deadline: float) -> Iterator[str]:
+        """wait_for_callback for the web chat: the same contract, read from its inbox."""
+        while time.monotonic() < deadline:
+            callbacks = []
+            for entry in self.web.take():  # the whole batch first, as with Telegram's
+                if entry.get("data") is not None and entry["message_id"] == message_id:
+                    callbacks.append(entry["data"])
+                else:
+                    self._buffer_message(self._from_web(entry))
+            yield from callbacks
+            time.sleep(1)
 
     def send_processing_started(self, chat_id: int, url: str) -> bool:
         """Notify user that processing has started."""

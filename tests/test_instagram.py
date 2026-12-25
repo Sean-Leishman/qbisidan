@@ -1,7 +1,5 @@
-"""Tests for the Instagram reel scraper — cheap metadata path, degradation to
-caption-only (missing key / over-duration / download or Gemini failure), and
-temp-file + uploaded-Gemini-file cleanup. Mocks yt-dlp AND the Gemini client;
-no network, no real API calls."""
+"""Tests for the Instagram scraper: cheap metadata path, reading a reel or photo post, and
+falling back to caption-only. Mocks yt-dlp, Gemini and the local reader; no network."""
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -33,8 +31,14 @@ def _metadata_info(**overrides) -> dict:
     return info
 
 
-def _fake_gemini_file(name="files/abc123", state_name="ACTIVE"):
-    return SimpleNamespace(name=name, uri="gs://files/abc123", state=SimpleNamespace(name=state_name))
+@pytest.fixture
+def local(tmp_path, monkeypatch):
+    """The local reader, stubbed, with downloads going to an empty folder."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    with patch("src.scrapers.instagram.local_media") as reader:
+        reader.transcribe.return_value = "Come check out this dish."
+        reader.read_screen.return_value = "- The Harp, Covent Garden"
+        yield reader
 
 
 # ── can_handle ────────────────────────────────────────────────────────────
@@ -95,176 +99,53 @@ class TestGetMetadata:
         assert opts.get("cookiefile") == "/tmp/cookies.txt"
 
 
-# ── degradation paths ─────────────────────────────────────────────────────
+# ── reading a post ────────────────────────────────────────────────────────
 
-class TestDegradation:
-    def test_missing_gemini_key_degrades_to_caption_only(self):
-        scraper = InstagramScraper(gemini_api_key="")  # no key configured
-        ydl = _fake_ydl(_metadata_info())
-        with patch("yt_dlp.YoutubeDL", return_value=ydl):
-            with patch("google.genai.Client") as client_cls:
-                result = scraper.scrape("https://www.instagram.com/reel/abc/")
+class TestReel:
+    def test_speech_and_screen_text_end_up_in_the_content(self, local, tmp_path):
+        with patch("yt_dlp.YoutubeDL", return_value=_fake_ydl(_metadata_info())):
+            result = InstagramScraper().scrape("https://www.instagram.com/reel/abc/")
 
+        assert "## Transcript\n\nCome check out this dish." in result.content
+        assert "## On-Screen\n\n- The Harp, Covent Garden" in result.content
+        assert "## Caption\n\nCaption text \\#food" in result.content
         assert result.content_type == "instagram"
-        assert result.content == "Caption text #food"
-        assert result.title == "A reel"
-        # Never even tried to talk to Gemini.
-        client_cls.assert_not_called()
+        assert list(tmp_path.iterdir()) == []  # the video is not left behind
 
-    def test_over_duration_degrades_to_caption_only(self):
-        scraper = InstagramScraper(gemini_api_key="fake-key", max_duration_seconds=30)
-        ydl = _fake_ydl(_metadata_info(duration=600))
-        with patch("yt_dlp.YoutubeDL", return_value=ydl):
-            with patch("google.genai.Client") as client_cls:
-                result = scraper.scrape("https://www.instagram.com/reel/abc/")
-
-        assert result.content == "Caption text #food"
-        client_cls.assert_not_called()
-
-    def test_gemini_call_failure_degrades_to_caption_only(self):
-        scraper = InstagramScraper(gemini_api_key="fake-key")
-        ydl = _fake_ydl(_metadata_info())
-
-        client = MagicMock()
-        client.files.upload.return_value = _fake_gemini_file()
-        client.models.generate_content.side_effect = RuntimeError("Gemini is down")
-
-        with patch("yt_dlp.YoutubeDL", return_value=ydl):
-            with patch("google.genai.Client", return_value=client):
-                result = scraper.scrape("https://www.instagram.com/reel/abc/")
-
-        assert result.content == "Caption text #food"
-        # Cleanup still ran despite the failure.
-        client.files.delete.assert_called_once_with(name="files/abc123")
-
-    def test_download_failure_degrades_to_caption_only(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-        scraper = InstagramScraper(gemini_api_key="fake-key")
-        ydl = _fake_ydl(_metadata_info())
-
-        with patch("yt_dlp.YoutubeDL", return_value=ydl):
+    @pytest.mark.parametrize("broken", ["download", "reader", "too long"])
+    def test_an_unreadable_reel_keeps_its_caption_and_says_so(self, local, tmp_path, broken):
+        ydl = _fake_ydl(_metadata_info(duration=600 if broken == "too long" else 45))
+        if broken == "download":
             ydl.download.side_effect = RuntimeError("network blip")
-            with patch("google.genai.Client") as client_cls:
-                result = scraper.scrape("https://www.instagram.com/reel/abc/")
+        if broken == "reader":
+            local.transcribe.side_effect = RuntimeError("boom")
+        with patch("yt_dlp.YoutubeDL", return_value=ydl):
+            result = InstagramScraper().scrape("https://www.instagram.com/reel/abc/")
 
-        assert result.content == "Caption text #food"
-        # Never got as far as uploading anything.
-        client_cls.return_value.files.upload.assert_not_called()
-        # A failed download must not leave its (empty) temp file behind — a
-        # backfill of thousands of reels would otherwise slowly fill /tmp.
+        assert result.content.startswith("> [!warning] Only the caption was read: ")
+        assert result.content.endswith("## Caption\n\nCaption text \\#food")
         assert list(tmp_path.iterdir()) == []
 
 
-# ── happy path: transcript + visual, cleanup ─────────────────────────────
-
-class TestSuccessfulTranscription:
-    def test_full_scrape_returns_transcript_and_visual(self):
-        scraper = InstagramScraper(gemini_api_key="fake-key")
-        ydl = _fake_ydl(_metadata_info())
-
-        client = MagicMock()
-        client.files.upload.return_value = _fake_gemini_file()
-        client.models.generate_content.return_value = SimpleNamespace(
-            text="TRANSCRIPT:\nCome check out this dish.\n\nVISUAL:\nA plated pasta dish on a wooden table."
-        )
-
-        with patch("yt_dlp.YoutubeDL", return_value=ydl):
-            with patch("google.genai.Client", return_value=client):
-                result = scraper.scrape("https://www.instagram.com/reel/abc/")
-
-        assert "Come check out this dish." in result.content
-        assert "A plated pasta dish on a wooden table." in result.content
-        assert "## Caption\n\nCaption text \\#food" in result.content
-        assert result.content_type == "instagram"
-        assert result.description == "Caption text #food"
-
-    def test_photo_post_is_read_from_its_pictures(self):
-        scraper = InstagramScraper(gemini_api_key="fake-key")
+class TestPhotoPost:
+    def _scrape(self, client):
         slides = [{"thumbnail": f"https://example.com/{n}.jpg", "formats": []} for n in (1, 2)]
         ydl = _fake_ydl(_metadata_info(duration=None, thumbnail=None, entries=slides))
+        with patch("yt_dlp.YoutubeDL", return_value=ydl), patch("google.genai.Client", return_value=client), \
+                patch("requests.get", side_effect=lambda url, **_: MagicMock(content=url.encode())):
+            return InstagramScraper(gemini_api_key="fake-key").scrape("https://www.instagram.com/p/abc/")
+
+    def test_gemini_reads_the_pictures(self, local):
         client = MagicMock()
         client.models.generate_content.return_value = SimpleNamespace(text="Slide 1: The Harp, Covent Garden")
-
-        with patch("yt_dlp.YoutubeDL", return_value=ydl), patch("google.genai.Client", return_value=client), \
-                patch("requests.get", return_value=MagicMock(content=b"jpeg")) as get:
-            result = scraper.scrape("https://www.instagram.com/p/abc/")
-
-        assert [call.args[0] for call in get.call_args_list] == ["https://example.com/1.jpg", "https://example.com/2.jpg"]
+        result = self._scrape(client)
         assert "## On-Screen\n\nSlide 1: The Harp, Covent Garden" in result.content
         assert "Caption text" in result.content
+        sent = client.models.generate_content.call_args.kwargs["contents"]
+        assert [part for part in sent if isinstance(part, str)][:2] == ["Slide 1:", "Slide 2:"]
 
-    def test_temp_file_and_uploaded_file_deleted_on_success(self):
-        scraper = InstagramScraper(gemini_api_key="fake-key")
-        ydl = _fake_ydl(_metadata_info())
-
-        uploaded_file = _fake_gemini_file()
+    def test_pictures_are_read_locally_when_gemini_fails(self, local):
         client = MagicMock()
-        client.files.upload.return_value = uploaded_file
-        client.models.generate_content.return_value = SimpleNamespace(
-            text="TRANSCRIPT:\nHi\n\nVISUAL:\nA room"
-        )
-
-        captured_path = {}
-        real_download = InstagramScraper._download_video
-
-        def spy_download(self, url):
-            path = real_download(self, url)
-            captured_path["path"] = path
-            return path
-
-        with patch("yt_dlp.YoutubeDL", return_value=ydl):
-            with patch("google.genai.Client", return_value=client):
-                with patch.object(InstagramScraper, "_download_video", spy_download):
-                    scraper.scrape("https://www.instagram.com/reel/abc/")
-
-        import os
-        assert "path" in captured_path
-        assert not os.path.exists(captured_path["path"])
-        client.files.delete.assert_called_once_with(name=uploaded_file.name)
-
-    def test_temp_file_deleted_when_generate_content_raises(self):
-        scraper = InstagramScraper(gemini_api_key="fake-key")
-        ydl = _fake_ydl(_metadata_info())
-
-        client = MagicMock()
-        client.files.upload.return_value = _fake_gemini_file()
-        client.models.generate_content.side_effect = RuntimeError("boom")
-
-        captured_path = {}
-        real_download = InstagramScraper._download_video
-
-        def spy_download(self, url):
-            path = real_download(self, url)
-            captured_path["path"] = path
-            return path
-
-        with patch("yt_dlp.YoutubeDL", return_value=ydl):
-            with patch("google.genai.Client", return_value=client):
-                with patch.object(InstagramScraper, "_download_video", spy_download):
-                    scraper.scrape("https://www.instagram.com/reel/abc/")
-
-        import os
-        assert "path" in captured_path
-        assert not os.path.exists(captured_path["path"])
-
-
-# ── parsing helper ─────────────────────────────────────────────────────────
-
-class TestParseTranscriptVisual:
-    def test_parses_well_formed_response(self):
-        scraper = InstagramScraper()
-        transcript, visual = scraper._parse_transcript_visual(
-            "TRANSCRIPT:\nHello there\n\nVISUAL:\nA kitchen counter"
-        )
-        assert transcript == "Hello there"
-        assert visual == "A kitchen counter"
-
-    def test_falls_back_to_raw_text_when_unparseable(self):
-        scraper = InstagramScraper()
-        transcript, visual = scraper._parse_transcript_visual("just some raw text")
-        assert transcript == "just some raw text"
-        assert visual == ""
-
-    def test_empty_text(self):
-        scraper = InstagramScraper()
-        assert scraper._parse_transcript_visual("") == ("", "")
+        client.models.generate_content.side_effect = RuntimeError("402 credits are depleted")
+        local.read_pictures.side_effect = lambda pictures: f"Slide 1: read {len(pictures)} here"
+        assert "Slide 1: read 2 here" in self._scrape(client).content

@@ -80,18 +80,14 @@ class YouTubeConfig:
 
 @dataclass
 class InstagramConfig:
-    """Configuration for the Instagram reel scraper's video understanding call."""
+    """Configuration for the Instagram scraper."""
 
     # Netscape-format cookies.txt for reels that need a logged-in session
     # (private accounts, age-gated content). Same idiom as youtube.cookies_file.
     cookies_file: str | None = None
-    # Gemini model used for the video-understanding call (speech transcript +
-    # on-screen visuals). Must be a model that accepts video input via the
-    # Files API. Deliberately the same default as ai.gemini_model — already
-    # known to support video input via the Files API.
+    # Gemini model that reads the pictures of a photo post. Reels are read on this machine.
     video_model: str = "gemini-flash-latest"
-    # Video is ~300 tokens/second, so a stray 20-minute reel would otherwise
-    # silently become a ~400k-token call. Over this limit -> caption-only.
+    # Over this limit -> caption-only, so one long reel can't hold up the queue.
     max_duration_seconds: int = 180
     # Folder holding Instagram's "Download your information" (DYI) export —
     # searched recursively for saved_posts.json / liked_posts.json. No login,

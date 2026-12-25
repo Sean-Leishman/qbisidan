@@ -159,11 +159,9 @@ class ObsidianNoteGenerator:
 
         if scraped.content:
             content_parts.append("")
-            # A reel that was read already carries its own "## Transcript" heading.
-            if not scraped.content.startswith("## Transcript"):
-                content_parts.append(
-                    "## Transcript" if scraped.content_type in ("youtube", "instagram") else "## Article"
-                )
+            # An Instagram post carries its own headings: transcript, on-screen, caption.
+            if scraped.content_type != "instagram":
+                content_parts.append("## Transcript" if scraped.content_type == "youtube" else "## Article")
             if scraped.extra.get("partial_text"):
                 content_parts.append(
                     f"> [!warning] Only {len(scraped.content)} characters came through — this may"
@@ -250,27 +248,56 @@ class ObsidianNoteGenerator:
         else:
             folder = self._get_output_folder(scraped.content_type)
 
-        filename = self._generate_filename(scraped)
         content = self.generate_note(
             scraped, summary, user_notes, related_links, resolved_tags, resolved_sources, status
         )
 
-        # Create full path
-        full_folder = self.vault_path / folder
-        full_folder.mkdir(parents=True, exist_ok=True)
-        file_path = full_folder / filename
-
-        # Handle duplicate filenames
-        counter = 1
-        while file_path.exists():
-            base_name = self._sanitize_filename(
-                f"{scraped.author} – {scraped.title}" if scraped.author else scraped.title
-            )
-            filename = f"{base_name} ({counter}).md"
-            file_path = full_folder / filename
-            counter += 1
+        file_path = self._free_path(folder, scraped)
 
         # Write file
         file_path.write_text(content, encoding="utf-8")
 
         return file_path, folder
+
+    def add_summary(
+        self,
+        path: Path,
+        scraped: ScrapedContent,
+        summary: SummaryResult,
+        related_links: list[str] | None = None,
+        folder_override: str | None = None,
+        resolved_tags: list[str] | None = None,
+        resolved_sources: list[str] | None = None,
+    ) -> tuple[Path, str]:
+        """Put the AI sections into a page that save_note wrote without them.
+
+        Only the gaps are filled: what was changed on the page since then stays.
+        """
+        text = path.read_text(encoding="utf-8")
+        above, notes, below = text.partition("\n\n## Notes")
+        tags = self._format_tag_links(resolved_tags or [])
+        above = re.sub(r"^> \*\*Tags:\*\* *(.*)$", lambda m: f"> **Tags:** {tags} {m[1]}".rstrip(), above, count=1, flags=re.M)
+        above = re.sub(r'^title: ".*"$', lambda _: f'title: "{scraped.title}"', above, count=1, flags=re.M)
+        path.write_text(
+            "\n".join([above, *self._summary_parts(summary, related_links, resolved_sources)]) + notes + below,
+            encoding="utf-8",
+        )
+        current = str(path.parent.relative_to(self.vault_path))
+        folder = folder_override or current
+        if folder != current or not path.stem.startswith(self._generate_filename(scraped).removesuffix(".md")):
+            path = path.rename(self._free_path(folder, scraped))
+        return path, folder
+
+    def _free_path(self, folder: str, scraped: ScrapedContent) -> Path:
+        """Where the note goes, numbered if that name is taken."""
+        full_folder = self.vault_path / folder
+        full_folder.mkdir(parents=True, exist_ok=True)
+        file_path = full_folder / self._generate_filename(scraped)
+        counter = 1
+        while file_path.exists():
+            base_name = self._sanitize_filename(
+                f"{scraped.author} – {scraped.title}" if scraped.author else scraped.title
+            )
+            file_path = full_folder / f"{base_name} ({counter}).md"
+            counter += 1
+        return file_path

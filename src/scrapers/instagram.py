@@ -1,30 +1,16 @@
-"""Instagram reel/post scraper — downloads the video and uses Gemini for BOTH
-speech transcription and on-screen visual understanding in one call.
+"""Instagram reel/post scraper: turns a post into text for the summariser.
 
-No Whisper, no ffmpeg frame extraction, no new dependency: Gemini takes video
-files directly via the Files API, and yt-dlp (already a dep) can download an
-Instagram reel same as a YouTube video.
-
-Video understanding is Gemini-only by design — Anthropic won't take raw video
-and Groq is audio-only — so this reads `ai.gemini_api_key` directly rather
-than whatever provider the summarizer is configured for. Missing key, over-
-duration video, download failure, or Gemini failure: all degrade to
-caption-only rather than raising. A thin note beats no note.
-
-# ponytail: `_transcribe_video`'s one-call transcript+visual read is the
-# natural fallback for YouTube Shorts, which usually have no captions
-# (`YouTubeScraper._get_transcript()` returns "") and so make thin notes
-# today. The hook point is exactly that empty-transcript case. Do not wire
-# it up yet — it's an upgrade for when Shorts notes are annoying enough to
-# justify the extra Gemini video cost, not before.
+A reel is read on this machine (local_media.py): what is said, and the text on screen. A photo
+post goes to Gemini first, because it can read handwriting, and is read here when that fails.
+If neither works the note has only the caption: a thin note beats no note.
 """
 import logging
 import re
 import tempfile
-import time
 from datetime import datetime
 from pathlib import Path
 
+from . import local_media
 from .base import BaseScraper, ScrapedContent
 
 logger = logging.getLogger(__name__)
@@ -33,17 +19,6 @@ INSTAGRAM_PATTERNS = [
     # Copied from a browser, a link can have the account in it: instagram.com/<account>/p/<code>/
     r"instagram\.com/(?:(?!share/)[\w.]+/)?(?:reels?|p)/([\w-]+)",
 ]
-
-_TRANSCRIPT_VISUAL_PROMPT = (
-    "Transcribe all speech in this video verbatim. Then, separately, describe "
-    "what is shown on screen — on-screen text, locations, dishes, rooms, "
-    "products, and anything else visually notable.\n\n"
-    "Format your response EXACTLY as:\n"
-    "TRANSCRIPT:\n"
-    "<verbatim speech transcript, or \"(no speech)\" if there is none>\n\n"
-    "VISUAL:\n"
-    "<description of on-screen content>"
-)
 
 _SLIDES_PROMPT = (
     "These are the pictures of one Instagram post, in order. For each, write \"Slide N:\", "
@@ -58,7 +33,7 @@ class InstagramScraper(BaseScraper):
     `get_metadata()` is the cheap path — a yt-dlp metadata-only fetch (no
     video download) that returns caption/uploader/thumbnail/duration. This is
     the path Phase 4's backfill filter calls to judge relevance BEFORE paying
-    for a video download + Gemini transcription; `scrape()` calls it too, as
+    for a video download + transcription; `scrape()` calls it too, as
     the first step of the expensive path.
     """
 
@@ -140,39 +115,30 @@ class InstagramScraper(BaseScraper):
             },
         )
 
-    def _caption_only(self, url: str, metadata: dict, reason: str) -> ScrapedContent:
-        logger.warning(f"Instagram reel degraded to caption-only for {url}: {reason}")
-        return self._build_content(url, metadata, content=metadata.get("caption") or "")
-
-    # ── Expensive path: download + Gemini video understanding ───────────────
+    # ── Expensive path: download, then read the video or pictures ───────────
 
     def scrape(self, url: str) -> ScrapedContent:
         """Scrape an Instagram reel/post: metadata, then (if possible) the
-        actual spoken words and on-screen visuals via Gemini. Falls back to
-        caption-only on any degradation condition — never crashes the bookmark
-        pipeline over a missing key or a flaky download."""
+        actual spoken words and on-screen text. Falls back to caption-only on
+        any degradation condition — never crashes the bookmark pipeline over a
+        flaky download."""
         metadata = self.get_metadata(url)
 
-        if not self.gemini_api_key:
-            return self._caption_only(url, metadata, "GEMINI_API_KEY not configured")
-
-        duration = metadata.get("duration")
-        if duration and duration > self.max_duration_seconds:
-            return self._caption_only(
-                url, metadata,
-                f"duration {duration}s exceeds max_duration_seconds={self.max_duration_seconds}",
-            )
-
-        try:
-            if metadata.get("images"):
-                transcript, visual = "", self._read_slides(metadata["images"])
-            else:
-                transcript, visual = self._transcribe_video(url)
-        except Exception as e:
-            logger.warning(f"Instagram understanding failed for {url}: {e}")
-            return self._caption_only(url, metadata, f"Gemini call failed: {e}")
-
+        transcript = visual = ""
         sections = []
+        try:
+            duration = metadata.get("duration")
+            if duration and duration > self.max_duration_seconds:
+                raise ValueError(f"it is {duration}s long, over the {self.max_duration_seconds}s limit")
+            if metadata.get("images"):
+                visual = self._read_slides(metadata["images"])
+            else:
+                transcript, visual = self._read_video(url)
+        except Exception as e:
+            logger.warning(f"Only the caption was read for {url}: {e}")
+            # On the page too: a caption alone looks like a reel with nothing in it.
+            sections.append(f"> [!warning] Only the caption was read: {str(e).partition(chr(10))[0][:200]}")
+
         if transcript:
             sections.append(f"## Transcript\n\n{transcript}")
         if visual:
@@ -188,16 +154,24 @@ class InstagramScraper(BaseScraper):
     def _read_slides(self, image_urls: list[str]) -> str:
         """The text on a photo post's pictures: where "10 best pubs" posts keep the names."""
         import requests
-        from google import genai
-        from google.genai import types
 
         pictures = []
         for image_url in image_urls:
             response = requests.get(image_url, timeout=30)
             response.raise_for_status()
-            pictures.append(types.Part.from_bytes(data=response.content, mime_type="image/jpeg"))
-        client = genai.Client(api_key=self.gemini_api_key)
-        return (client.models.generate_content(model=self.video_model, contents=[*pictures, _SLIDES_PROMPT]).text or "").strip()
+            pictures.append(response.content)
+        try:
+            from google import genai
+            from google.genai import types
+
+            # Numbered, or Flash-Lite shuffles a long post's slides and can drop one.
+            parts = [part for n, picture in enumerate(pictures, 1)
+                     for part in (f"Slide {n}:", types.Part.from_bytes(data=picture, mime_type="image/jpeg"))]
+            client = genai.Client(api_key=self.gemini_api_key)
+            return (client.models.generate_content(model=self.video_model, contents=[*parts, _SLIDES_PROMPT]).text or "").strip()
+        except Exception as e:
+            logger.warning(f"Gemini couldn't read the pictures, reading them here: {e}")
+            return local_media.read_pictures(pictures)
 
     def _download_video(self, url: str) -> str:
         """Download the reel to a temp mp4 file. Caller owns cleanup of the
@@ -228,57 +202,11 @@ class InstagramScraper(BaseScraper):
             raise
         return tmp_path
 
-    def _wait_for_active(self, client, file, timeout: float = 60.0, interval: float = 2.0):
-        """Poll the Gemini Files API until the upload leaves PROCESSING."""
-        elapsed = 0.0
-        state_name = getattr(file.state, "name", file.state)
-        while state_name == "PROCESSING" and elapsed < timeout:
-            time.sleep(interval)
-            elapsed += interval
-            file = client.files.get(name=file.name)
-            state_name = getattr(file.state, "name", file.state)
-        if state_name == "FAILED":
-            raise RuntimeError(f"Gemini file processing failed for {file.name}")
-        return file
-
-    def _parse_transcript_visual(self, text: str) -> tuple[str, str]:
-        if not text:
-            return "", ""
-        match = re.search(r"TRANSCRIPT:\s*(.*?)\s*VISUAL:\s*(.*)", text, re.DOTALL | re.IGNORECASE)
-        if match:
-            return match.group(1).strip(), match.group(2).strip()
-        # Model didn't follow the format — keep the raw text as the transcript
-        # rather than discarding it.
-        return text.strip(), ""
-
-    def _transcribe_video(self, url: str) -> tuple[str, str]:
-        """Download the reel, upload it to the Gemini Files API, run one prompt
-        for verbatim speech transcript + on-screen visual description.
-
-        Always deletes the temp file AND the uploaded Gemini file, including on
-        failure — a try/finally so nothing leaks into Gemini's storage or /tmp.
-        """
-        from google import genai
-
+    def _read_video(self, url: str) -> tuple[str, str]:
+        """(what is said, the text on screen)"""
         video_path = self._download_video(url)
-        client = genai.Client(api_key=self.gemini_api_key)
-        uploaded = None
         try:
-            uploaded = client.files.upload(file=video_path)
-            uploaded = self._wait_for_active(client, uploaded)
-
-            response = client.models.generate_content(
-                model=self.video_model,
-                contents=[uploaded, _TRANSCRIPT_VISUAL_PROMPT],
-            )
-            return self._parse_transcript_visual(response.text)
+            transcript = local_media.transcribe(video_path)
+            return transcript, local_media.read_screen(video_path, spoken=transcript)
         finally:
-            if uploaded is not None and getattr(uploaded, "name", None):
-                try:
-                    client.files.delete(name=uploaded.name)
-                except Exception as e:
-                    logger.warning(f"Failed to delete Gemini file {uploaded.name}: {e}")
-            try:
-                Path(video_path).unlink(missing_ok=True)
-            except Exception as e:
-                logger.warning(f"Failed to delete temp video {video_path}: {e}")
+            Path(video_path).unlink(missing_ok=True)

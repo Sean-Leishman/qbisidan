@@ -7,3 +7,6 @@ requests>=2.31.0
 pyyaml>=6.0
 python-dateutil>=2.8.0
 pymupdf4llm>=2.2
+faster-whisper>=1.2.1
+rapidocr>=3.10.1
+av<18  # faster-whisper 1.2.1 fails on 18

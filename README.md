@@ -273,7 +273,8 @@ Telegram message
 
 - **Summarizer** (`src/summarizer.py`) — structured summary + metadata (category, plain-text tag terms, action items, key concepts). YouTube summaries cover the full video with timestamped segments.
 - **QuestionAgent** (`src/agents/question_agent.py`) — Socratic review questions for YouTube videos.
-- **InstagramScraper** (`src/scrapers/instagram.py`) — downloads a reel with yt-dlp and sends it straight to Gemini's Files API for one call that both transcribes speech and describes on-screen visuals. Always uses `ai.gemini_api_key` regardless of the configured summarizer provider (video input is Gemini-only); missing key, over-duration video, or a failed download/Gemini call all degrade to a caption-only note rather than failing the bookmark.
+- **InstagramScraper** (`src/scrapers/instagram.py`) — downloads a reel with yt-dlp and reads it on this machine (`src/scrapers/local_media.py`): speech with faster-whisper, on-screen text with RapidOCR. Photo posts go to Gemini first and are read locally if that fails. An over-duration video or a failed download degrades to a caption-only note.
+- **PendingSummaries** (`src/pending.py`) — when the AI call fails, the page is saved with its full text and waits in `data/pending_summaries.json`; the summary is tried again every hour and added to the same page.
 
 Both use the provider from `config.yaml → ai:` (currently Gemini Flash).
 
@@ -307,8 +308,8 @@ vault_writer:
 
 instagram:
   cookies_file: ""            # Netscape cookies.txt, for private/age-gated reels
-  video_model: "gemini-flash-latest"   # must accept video input; always uses the Gemini key
-  max_duration_seconds: 180   # longer reels degrade to caption-only, not a huge Gemini bill
+  video_model: "gemini-3.5-flash-lite"   # reads photo posts; always uses the Gemini key
+  max_duration_seconds: 180   # longer reels get a caption-only note
 
 routing_categories:           # AI routes articles to category subfolders
   - name: "Programming"

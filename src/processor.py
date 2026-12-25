@@ -3,6 +3,7 @@ import logging
 import re
 import time
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 from .agents.question_agent import QuestionAgent
@@ -14,6 +15,7 @@ from .config import Config
 from .crawl_state import CrawlRunState, CrawlStateStore
 from .linker import NoteLinkEngine
 from .obsidian import ObsidianNoteGenerator
+from .pending import PendingSummaries, scraped_from
 from .scrapers import ChannelEnumerator, InstagramScraper, WebpageScraper, YouTubeScraper
 from .scrapers.channel import StaleCookiesError
 from .scrapers.instagram_export import ExportNotFoundError, load_instagram_export
@@ -106,6 +108,7 @@ class Processor:
             cookies_file=config.youtube.cookies_file,
         )
         self.crawl_state = CrawlStateStore(config.channel_crawl.state_file)
+        self.pending = PendingSummaries()
         self.linker = NoteLinkEngine(vault_path=config.vault_path)
         self.note_generator = ObsidianNoteGenerator(
             vault_path=config.vault_path,
@@ -314,35 +317,13 @@ class Processor:
                 logger.exception(f"Error saving {url}")
                 return ProcessingResult(url=url, success=False, error=str(e))
         try:
-            summarizer = self._summarizer_for(provider) if provider else self.summarizer
-            summary = summarizer.summarize(scraped, user_notes=user_notes)
-            logger.info(f"AI category: {summary.category}, tags: {summary.tags}")
-            if scraped.content_type == "instagram" and summary.title:
-                scraped.title = summary.title  # Instagram only ever gives "Video by <account>"
-
-            if scraped.content_type == "youtube":
-                try:
-                    questions = self.question_agent.run(summary.summary, scraped.title)
-                    if questions:
-                        summary.review_questions = questions
-                        logger.info(f"Generated {len(questions)} review questions")
-                except Exception as e:
-                    logger.warning(f"Question generation failed: {e}")
-
-            resolved_tags = self.linker.resolve_tags(summary.tags)
-            related_links = self.linker.find_related_notes(summary.key_concepts, summary.tags)
-            resolved_sources = self._ensure_mentioned_sources(
-                summary.mentioned_sources,
-                self.note_generator._generate_filename(scraped).removesuffix(".md"),
-            )
-            folder_override = self._get_folder_for_content(scraped, summary)
-
+            summary, ai_parts = self._summarise(scraped, user_notes, provider)
+        except Exception as e:
+            logger.exception(f"Summary failed for {url}, saving the page without it")
+            return self._save_unsummarised(scraped, user_notes, provider, status, e)
+        try:
             file_path, folder = self.note_generator.save_note(
-                scraped, summary, user_notes, related_links, folder_override,
-                resolved_tags=resolved_tags,
-                resolved_sources=resolved_sources,
-                status=status,
-            )
+                scraped, summary, user_notes, status=status, **ai_parts)
             logger.info(f"Created: {file_path}")
             self.telegram.log_activity("note")
             return ProcessingResult(url=url, success=True, title=scraped.title, folder=folder,
@@ -350,6 +331,76 @@ class Processor:
         except Exception as e:
             logger.exception(f"Error saving scraped content for {url}")
             return ProcessingResult(url=url, success=False, error=str(e))
+
+    def _summarise(self, scraped, user_notes: str | None, provider: str | None) -> tuple:
+        """(summary, the parts of the note that come from it). Sets the AI's title on an Instagram post."""
+        summarizer = self._summarizer_for(provider) if provider else self.summarizer
+        summary = summarizer.summarize(scraped, user_notes=user_notes)
+        logger.info(f"AI category: {summary.category}, tags: {summary.tags}")
+        if scraped.content_type == "instagram" and summary.title:
+            scraped.title = summary.title  # Instagram only ever gives "Video by <account>"
+
+        if scraped.content_type == "youtube":
+            try:
+                questions = self.question_agent.run(summary.summary, scraped.title)
+                if questions:
+                    summary.review_questions = questions
+                    logger.info(f"Generated {len(questions)} review questions")
+            except Exception as e:
+                logger.warning(f"Question generation failed: {e}")
+
+        resolved_tags = self.linker.resolve_tags(summary.tags)
+        related_links = self.linker.find_related_notes(summary.key_concepts, summary.tags)
+        resolved_sources = self._ensure_mentioned_sources(
+            summary.mentioned_sources,
+            self.note_generator._generate_filename(scraped).removesuffix(".md"),
+        )
+        return summary, {
+            "related_links": related_links,
+            "folder_override": self._get_folder_for_content(scraped, summary),
+            "resolved_tags": resolved_tags,
+            "resolved_sources": resolved_sources,
+        }
+
+    def _save_unsummarised(self, scraped, user_notes, provider, status, error: Exception) -> ProcessingResult:
+        """Keep what was read even though the AI call failed; _retry_summaries() finishes the page."""
+        try:
+            file_path, folder = self.note_generator.save_note(scraped, None, user_notes, status=status)
+            self.pending.add(file_path, scraped, user_notes, provider)
+        except Exception as e:
+            logger.exception(f"Error saving {scraped.url}")
+            return ProcessingResult(url=scraped.url, success=False, error=str(e))
+        self.telegram.set_flag("summary_failed_hour", _this_hour())
+        self.telegram.log_activity("note")
+        return ProcessingResult(
+            url=scraped.url, success=True, title=scraped.title, folder=folder, note=file_path.stem,
+            message=f"No summary yet: {_md(str(error)[:200])}\nThe text is saved, and I'll try again every hour.")
+
+    def _retry_summaries(self) -> None:
+        """Summarise pages saved without one. After a failure, wait for the next hour."""
+        entries = self.pending.load()
+        if not entries or self.telegram.get_flag("summary_failed_hour") == _this_hour():
+            return
+        chat = self.config.telegram.allowed_chat_ids[0]
+        for entry in entries[:5]:  # a few per run, so new messages aren't kept waiting
+            scraped, path = scraped_from(entry), Path(entry["note"])
+            if not path.exists():
+                self.telegram.send_notification(chat, f"Skipped a summary: *{_md(path.stem)}* was moved or deleted.")
+                self.pending.save(self.pending.load()[1:])
+                continue
+            try:
+                summary, ai_parts = self._summarise(scraped, entry["user_notes"], entry["provider"])
+                path, folder = self.note_generator.add_summary(path, scraped, summary, **ai_parts)
+            except Exception:
+                logger.exception(f"Summary failed again for {scraped.url}")
+                self.telegram.set_flag("summary_failed_hour", _this_hour())
+                self.pending.save(self.pending.load()[1:] + [entry])  # to the back: one bad page mustn't block the rest
+                return
+            self.pending.save(self.pending.load()[1:])
+            logger.info(f"Summary added: {path}")
+            self.telegram.send_notification(chat, f"Summary added: *{_md(scraped.title)}*\nIn: `{folder}`")
+            if found := places.from_summary(summary.places):
+                self._offer_places(chat, found, path.stem)
 
     def _process_url(
         self, cmd: ParsedCommand, message: TelegramMessage,
@@ -435,9 +486,9 @@ class Processor:
 
     def _maybe_watch_later(self) -> None:
         """Once an hour: bookmark anything new on the Watch Later playlist (youtube.watch_later_url)."""
-        from datetime import date, datetime
+        from datetime import date
         url = self.config.youtube.watch_later_url
-        hour = datetime.now().strftime("%Y-%m-%dT%H")
+        hour = _this_hour()
         if not url or self.telegram.get_flag("watch_later_hour") == hour:
             return
         self.telegram.set_flag("watch_later_hour", hour)  # before acting: a crash must not re-run every 5 min
@@ -771,7 +822,7 @@ class Processor:
             # metadata-only fetch — no download, no Gemini call), filter on
             # THAT before ever calling scraper.scrape(). This is the ordering
             # that matters for Instagram: scrape() there means download +
-            # Gemini video understanding, so an item the interest filter would
+            # speech and screen reading, so an item the interest filter would
             # reject must never reach it. YouTube's scraper has no
             # get_metadata, so it falls through to the stage-2b post-scrape
             # filter unchanged.
@@ -1801,7 +1852,7 @@ class Processor:
             if result.success:
                 if result.title:
                     self.telegram.send_success(message.chat_id, _md(result.title), result.folder or "")
-                elif result.message:
+                if result.message:
                     self.telegram.send_notification(message.chat_id, result.message)
             else:
                 retrying = message.attempts + 1 < MAX_ATTEMPTS
@@ -1928,6 +1979,10 @@ class Processor:
         if results:
             successful = sum(1 for r in results if r.success)
             logger.info(f"Processed {len(results)}: {successful} ok, {len(results) - successful} failed")
+        try:
+            self._retry_summaries()
+        except Exception:
+            logger.exception("Retrying summaries failed")
         try:  # last: it can take minutes, and messages shouldn't wait for it
             self._maybe_watch_later()
         except Exception:
@@ -1938,6 +1993,10 @@ class Processor:
 
 # A failed message is retried on later runs up to this many tries in total, then dropped.
 MAX_ATTEMPTS = 3
+
+
+def _this_hour() -> str:
+    return datetime.now().strftime("%Y-%m-%dT%H")
 
 
 def _show(text: str, limit: int = 300) -> str:

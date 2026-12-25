@@ -141,6 +141,8 @@ Write the summary now, then provide structured metadata.
 
 Use ONLY what is said, shown or captioned in the reel. Never add examples, tools, numbers, causes or advice of your own. A short reel gets a short note.
 
+The transcript is made by speech recognition and misspells names. Where the on-screen text or the caption has the same name, use that spelling, in the metadata too.
+
 Write exactly this, with no other headings:
 
 2–3 plain sentences: what the reel says and the point it makes. No heading above them.

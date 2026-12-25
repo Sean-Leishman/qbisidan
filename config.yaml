@@ -13,9 +13,9 @@ ai:
   groq_api_key: "${GROQ_API_KEY}"
   groq_model: "openai/gpt-oss-120b"
 
-  # Gemini (free tier)
+  # Gemini (free tier). Flash-Lite because its free limit is about 500 calls a day; Flash's is about 20.
   gemini_api_key: "${GEMINI_API_KEY}"
-  gemini_model: "gemini-flash-latest"
+  gemini_model: "gemini-3.5-flash-lite"
 
   # Anthropic (paid)
   anthropic_api_key: "${ANTHROPIC_API_KEY}"
@@ -70,13 +70,10 @@ instagram:
   # session (private accounts, age-gated content). Same idiom as
   # youtube.cookies_file. Leave blank to skip.
   cookies_file: ""
-  # Gemini model for the video-understanding call (speech transcript + visual
-  # description). Must accept video input via the Files API. Video understanding
-  # ALWAYS uses this Gemini key/model even if ai.provider is groq/anthropic —
-  # Anthropic can't take raw video and Groq is audio-only.
-  video_model: "gemini-flash-latest"
-  # Video is ~300 tokens/second (a 60s reel is ~18k tokens). A reel longer than
-  # this skips the Gemini call and produces a caption-only note instead.
+  # Reels are read on this machine. Photo posts go to this Gemini model first (it reads
+  # handwriting), whatever ai.provider is, and are read here if that fails.
+  video_model: "gemini-3.5-flash-lite"
+  # A longer reel gets a caption-only note: reading it would hold up the messages behind it.
   max_duration_seconds: 180
   # Folder holding Instagram's "Download your information" export, searched
   # recursively for saved_posts.json / liked_posts.json. Leave blank to skip

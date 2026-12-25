@@ -5,12 +5,15 @@ description = "Automated Obsidian bookmark processing with Telegram and AI summa
 requires-python = ">=3.11"
 dependencies = [
     "anthropic>=0.79.0",
+    "av<18",  # faster-whisper 1.2.1 fails on 18
     "beautifulsoup4>=4.14.3",
+    "faster-whisper>=1.2.1",
     "google-genai>=1.62.0",
     "groq>=1.0.0",
     "pymupdf4llm>=2.2",
     "python-dateutil>=2.9.0.post0",
     "pyyaml>=6.0.3",
+    "rapidocr>=3.10.1",
     "requests>=2.32.5",
     "trafilatura>=2.0.0",
     "youtube-transcript-api>=1.2.4",

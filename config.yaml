@@ -62,8 +62,8 @@ youtube:
   # only to read Watch Later / Liked / private playlists.
   cookies_file: ""
   # Playlist bookmarked automatically once an hour (summary + transcript, no topic
-  # filter). Paste the unlisted Watch Later playlist's URL. Blank: off.
-  watch_later_url: ""
+  # filter). The unlisted playlist's URL goes in .env: this repo is public. Unset: off.
+  watch_later_url: "${WATCH_LATER_URL}"
 
 instagram:
   # Path to a Netscape-format cookies.txt for reels that need a logged-in

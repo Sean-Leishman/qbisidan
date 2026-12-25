@@ -73,6 +73,9 @@ class YouTubeConfig:
     # browser extension while logged into YouTube). Takes precedence over
     # cookies_from_browser when both are set.
     cookies_file: str | None = None
+    # A playlist bookmarked automatically once an hour (the unlisted stand-in for
+    # Watch Later). Blank: off.
+    watch_later_url: str | None = None
 
 
 @dataclass
@@ -248,6 +251,7 @@ class Config:
                 ),
                 cookies_from_browser=data["youtube"].get("cookies_from_browser") or None,
                 cookies_file=data["youtube"].get("cookies_file") or None,
+                watch_later_url=data["youtube"].get("watch_later_url") or None,
             ),
             instagram=InstagramConfig(
                 cookies_file=data.get("instagram", {}).get("cookies_file") or None,

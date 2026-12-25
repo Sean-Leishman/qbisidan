@@ -114,6 +114,11 @@ class TestReadCommand:
         assert cmd.command_type == "read"
         assert cmd.url == "https://example.com/article"
 
+    def test_readsum_is_its_own_command(self):
+        cmd = parse_message("/readsum https://example.com/article")
+        assert cmd.command_type == "readsum"
+        assert cmd.url == "https://example.com/article"
+
 
 class TestWatchCommand:
     def test_watch_title(self):

@@ -91,6 +91,18 @@ class TestSaveScrapedRendersMentionedSources:
         assert "Sapiens" in note_content
         assert "Atomic Habits" in note_content
 
+    def test_source_links_back_to_the_saved_file(self, tmp_path, scraped):
+        p = make_processor(tmp_path)
+        p._get_folder_for_content = lambda *_: None
+        scraped.content_type = "instagram"  # saved as "Author – Title"
+        p.summarizer.summarize.return_value = SummaryResult(
+            summary="Summary text.", title="Habits: Why They Stick",
+            mentioned_sources=[{"title": "Sapiens", "type": "book"}],
+        )
+        assert p._save_scraped(scraped, user_notes=None).success
+        note = next((tmp_path / "02 Sources/Reels").glob("*.md"))
+        assert f"- [[{note.stem}]]" in (tmp_path / "02 Sources/Books/Sapiens.md").read_text()
+
     def test_empty_mentioned_sources_no_section_no_entity_notes(self, tmp_path, scraped):
         p = make_processor(tmp_path)
         p.summarizer.summarize.return_value = SummaryResult(summary="Summary text.")

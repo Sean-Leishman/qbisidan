@@ -49,7 +49,7 @@ def test_request_shape_and_text_only():
     assert a._call("p") == "Hello world"
     kw = a.calls[0]
     assert kw["model"] == "claude-sonnet-5-5"
-    assert kw["max_tokens"] == 8192 + BaseAgent.ANTHROPIC_THINKING_HEADROOM
+    assert kw["max_tokens"] == 8192 + BaseAgent.THINKING_HEADROOM
     assert kw["output_config"] == {"effort": "high"}
     assert kw["betas"] == ["server-side-fallback-2026-07-01"]
     assert kw["extra_body"] == {"fallbacks": "default"}

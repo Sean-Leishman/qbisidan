@@ -13,8 +13,10 @@ BOT_COMMANDS: list[tuple[str, str]] = [
     ("done", "Tick off a todo by a few of its words"),
     ("note", "New Fleeting Note (or a raw link, no AI)"),
     ("daily", "Add to today's daily note (daily task <text> for Tasks)"),
-    ("read", "Add to To Be Read"),
+    ("read", "<url> full text to read later; <title> To Be Read"),
+    ("readsum", "<url> full text to read later + AI summary"),
     ("watch", "Add to To Be Watched"),
+    ("place", "<name>, <area>: somewhere to go, on the places map"),
     ("someday", "Add to Someday"),
     ("project", "<name> todo <text> or <name> <text>"),
     ("event", "<title> <YYYY-MM-DD> <HH:MM> to calendar"),
@@ -22,6 +24,8 @@ BOT_COMMANDS: list[tuple[str, str]] = [
     ("search", "Search vault notes"),
     ("week", "Show This Week"),
     ("triage", "Sort Inbox"),
+    ("sort", "Go through saved reels, videos and articles"),
+    ("today", "The morning page again"),
     ("digest", "This week's digest"),
     ("drill", "Re-drill due lesson gaps"),
     ("teach", "<topic> to start a lesson with Claude; stop / screen"),
@@ -198,11 +202,15 @@ def parse_message(text: str, reply_to_text: str | None = None) -> ParsedCommand:
         done            — /done <words>      → tick the matching open todo (buttons if several)
         week            — /week              → list This Week
         triage          — /triage            → step through Inbox + last week's leftovers
+        sort            — /sort              → step through captured links still marked #Inbox
+        today           — /today             → the morning page again
         digest          — /digest            → write this ISO week's digest (04 Indexes/Digests)
         drill           — /drill             → spaced re-drill of due lesson gaps, one card at a time
         teach           — /teach <topic>     → relay a /teach lesson to Claude in tmux (stop | screen)
-        read            — /read              → 08 Trackers/To Be Read.md
+        read            — /read <url>        → full-text note, #ToRead; /read <title> → 08 Trackers/To Be Read.md
+        readsum         — /readsum <url>     → full text + AI summary, #ToRead
         watch           — /watch             → 08 Trackers/To Be Watched.md
+        place           — /place <name, area> → 02 Sources/Places/<name>.md
         fleeting_note   — /note              → 01 Fleeting Notes/<auto-title>.md
         daily_note      — /daily             → daily note ### Notes
         daily_task      — /daily task        → daily note ### Tasks
@@ -236,6 +244,10 @@ def parse_message(text: str, reply_to_text: str | None = None) -> ParsedCommand:
         return ParsedCommand(command_type="week", text="")
     if re.match(r"/triage\b", text, re.IGNORECASE):
         return ParsedCommand(command_type="triage", text="")
+    if re.match(r"/sort\b", text, re.IGNORECASE):
+        return ParsedCommand(command_type="sort", text="")
+    if re.match(r"/today\b", text, re.IGNORECASE):
+        return ParsedCommand(command_type="today", text="")
     if re.match(r"/drill\b", text, re.IGNORECASE):
         return ParsedCommand(command_type="drill", text="")
     if re.match(r"/teach\b", text, re.IGNORECASE):
@@ -272,6 +284,15 @@ def parse_message(text: str, reply_to_text: str | None = None) -> ParsedCommand:
         body = text[8:].strip()
         return ParsedCommand(command_type="someday", text=body)
 
+    # /readsum — before /read, which it also starts with
+    if text.lower().startswith("/readsum"):
+        url_match = _URL_PATTERN.search(text)
+        return ParsedCommand(
+            command_type="readsum",
+            text=text[8:].strip(),
+            url=url_match.group(0) if url_match else None,
+        )
+
     # /read
     if text.lower().startswith("/read"):
         body = text[5:].strip()
@@ -281,6 +302,9 @@ def parse_message(text: str, reply_to_text: str | None = None) -> ParsedCommand:
             text=body,
             url=url_match.group(0) if url_match else None,
         )
+
+    if re.match(r"/place\b", text, re.IGNORECASE):
+        return ParsedCommand(command_type="place", text=text[6:].strip())
 
     # /watch
     if text.lower().startswith("/watch"):

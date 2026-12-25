@@ -51,6 +51,7 @@ class TestCanHandle:
     def test_p_url(self):
         scraper = InstagramScraper()
         assert scraper.can_handle("https://www.instagram.com/p/Cabc123XYZ/")
+        assert scraper.can_handle("https://www.instagram.com/some.chef/p/Cabc123XYZ/?img_index=2")
 
     def test_rejects_non_instagram_url(self):
         scraper = InstagramScraper()
@@ -173,8 +174,24 @@ class TestSuccessfulTranscription:
 
         assert "Come check out this dish." in result.content
         assert "A plated pasta dish on a wooden table." in result.content
+        assert "## Caption\n\nCaption text \\#food" in result.content
         assert result.content_type == "instagram"
         assert result.description == "Caption text #food"
+
+    def test_photo_post_is_read_from_its_pictures(self):
+        scraper = InstagramScraper(gemini_api_key="fake-key")
+        slides = [{"thumbnail": f"https://example.com/{n}.jpg", "formats": []} for n in (1, 2)]
+        ydl = _fake_ydl(_metadata_info(duration=None, thumbnail=None, entries=slides))
+        client = MagicMock()
+        client.models.generate_content.return_value = SimpleNamespace(text="Slide 1: The Harp, Covent Garden")
+
+        with patch("yt_dlp.YoutubeDL", return_value=ydl), patch("google.genai.Client", return_value=client), \
+                patch("requests.get", return_value=MagicMock(content=b"jpeg")) as get:
+            result = scraper.scrape("https://www.instagram.com/p/abc/")
+
+        assert [call.args[0] for call in get.call_args_list] == ["https://example.com/1.jpg", "https://example.com/2.jpg"]
+        assert "## On-Screen\n\nSlide 1: The Harp, Covent Garden" in result.content
+        assert "Caption text" in result.content
 
     def test_temp_file_and_uploaded_file_deleted_on_success(self):
         scraper = InstagramScraper(gemini_api_key="fake-key")

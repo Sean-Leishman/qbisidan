@@ -3,6 +3,15 @@ import re
 import time
 from pathlib import Path
 
+from .scrapers.instagram import INSTAGRAM_PATTERNS
+
+
+def _link_key(url: str) -> str:
+    """What makes a link the same post. Instagram gives one reel many: a new query each time it's
+    shared, /p/ or /reel/, with or without the account."""
+    post = re.search(INSTAGRAM_PATTERNS[0], url)
+    return post.group(1) if post else url
+
 
 class NoteLinkEngine:
     """Find and link to existing notes across the vault."""
@@ -95,15 +104,18 @@ class NoteLinkEngine:
         return f"[[{link_path}|{display}]]"
 
     def find_note_by_url(self, url: str) -> str | None:
-        """Return the note title if any existing vault file references this URL.
+        """Return the title of the note saved from this URL, if there is one.
 
-        Scans all markdown files; returns the stem of the first match.
+        Only a note's `source:` line counts: notes also mention links they weren't saved from.
         """
+        wanted = _link_key(url)
         for md_file in self.vault_path.rglob("*.md"):
             if any(part.startswith(".") for part in md_file.parts):
                 continue
             try:
-                if url in md_file.read_text(encoding="utf-8", errors="ignore"):
+                text = md_file.read_text(encoding="utf-8", errors="ignore")
+                source = re.search(r'^source: *"?([^"\s]+)', text, re.MULTILINE)
+                if source and _link_key(source.group(1)) == wanted:
                     return md_file.stem
             except OSError:
                 pass

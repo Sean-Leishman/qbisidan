@@ -80,6 +80,15 @@ class TestGeocode:
         geocode(p, http, city="London", country="gb")
         assert p.point is None and "couldn't find" in p.note
 
+    def test_a_venue_named_after_its_address_is_found_there(self):
+        http = FakeHttp({"69 Colebrooke Row, London": [
+            venue("Colebrooke Row, Islington, London", -0.101, 51.534, "highway"),
+            venue("169, Colebrooke Row, Islington, London", -0.102, 51.536, "building"),
+            venue("The Bar With No Name, 69, Colebrooke Row, Islington, London", -0.103, 51.535)]})
+        p = Place("pub", "69 Colebrooke Row")
+        geocode(p, http, city="London", country="gb")
+        assert p.point == (-0.103, 51.535)
+
     def test_unknown_area_still_pins_the_venue(self):
         """'East London' is not a place Nominatim knows; that must not lose the pub."""
         http = FakeHttp({"The Royal Oak, London": [venue("The Royal Oak", -0.06, 51.53)]})

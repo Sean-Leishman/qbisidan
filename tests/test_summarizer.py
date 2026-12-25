@@ -1,6 +1,7 @@
 """Tests for summarizer module — SummaryResult, JSON parsing, truncation."""
 import pytest
 
+from src.scrapers.base import ScrapedContent
 from src.summarizer import Summarizer, SummaryResult
 
 
@@ -60,6 +61,16 @@ class TestTruncateContent:
     def test_exact_length_not_truncated(self, summarizer):
         text, flag = summarizer._truncate_content("a" * 50, max_chars=50)
         assert flag is False
+
+
+class TestPromptChoice:
+    def test_reel_is_asked_for_its_own_sections(self, summarizer):
+        seen = []
+        summarizer._call = lambda prompt: seen.append(prompt) or "ok"
+        summarizer.summarize(ScrapedContent(
+            url="u", title="t", content="## Transcript\n\nspoken words", content_type="instagram"))
+        for part in ("## Ideas", "## Shown", "## References", "## Sentiment", "spoken words"):
+            assert part in seen[0]
 
 
 # ── JSON parsing ───────────────────────────────────────────────────────────────
@@ -148,13 +159,15 @@ class TestMentionedSources:
             'Summary text.\n```json\n'
             '{"category": "Other", "tags": [], "action_items": [], '
             '"review_questions": [], "key_concepts": [], '
-            '"mentioned_sources": [{"title": "Sapiens", "type": "book", "author": "Yuval Noah Harari"}]}'
+            '"mentioned_sources": [{"title": "Sapiens", "type": "book", "author": "Yuval Noah Harari"}], '
+            '"places": [{"venue": "Jazu", "category": "nightlife"}]}'
             "\n```"
         )
         r = summarizer._parse_structured_response(response)
         assert r.mentioned_sources == [
             {"title": "Sapiens", "type": "book", "author": "Yuval Noah Harari"}
         ]
+        assert r.places == [{"venue": "Jazu", "category": "nightlife"}]
 
     def test_missing_field_defaults_to_empty_list(self, summarizer):
         """Older notes / models that ignore the field must not break parsing."""

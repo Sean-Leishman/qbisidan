@@ -115,6 +115,7 @@ class TestScreenshotPath:
     def test_a_place_is_kept_and_named_in_the_reply(self, tmp_path, monkeypatch):
         result = self.run(tmp_path, monkeypatch)
         assert result.success and "BAO Soho" in result.message and "open till 10pm" in result.message
+        assert [place.venue for place in result.places] == ["BAO Soho"]  # offered as a button
         inbox = load_inbox()
         assert len(inbox) == 1 and inbox[0]["source"] == "Screenshot" and "Lexington" in inbox[0]["text"]
 

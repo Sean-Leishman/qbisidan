@@ -193,6 +193,16 @@ class TestFindNoteByUrl:
         result = NoteLinkEngine(vault).find_note_by_url(url)
         assert result == "My Article"
 
+    def test_a_link_only_mentioned_in_a_note_is_not_saved(self, vault):
+        url = "https://example.com/tool"
+        (vault / "A Reel.md").write_text(f'---\nsource: "https://example.com/reel"\n---\n[Tool]({url})\n')
+        assert NoteLinkEngine(vault).find_note_by_url(url) is None
+
+    def test_same_reel_shared_twice_is_found(self, vault):
+        (vault / "A Reel.md").write_text('---\nsource: "https://www.instagram.com/reel/AbC-1/?x=1"\n---\n')
+        assert NoteLinkEngine(vault).find_note_by_url("https://www.instagram.com/reel/AbC-1/?y=2") == "A Reel"
+        assert NoteLinkEngine(vault).find_note_by_url("https://www.instagram.com/some.chef/p/AbC-1/") == "A Reel"
+
     def test_returns_none_when_not_found(self, vault):
         result = NoteLinkEngine(vault).find_note_by_url("https://not-in-vault.com")
         assert result is None

@@ -149,6 +149,17 @@ class TestNoteSections:
         note = generator.generate_note(scraped_video, full_summary)
         assert "![Test Video Title](https://youtube.com/watch?v=abc123)" in note
 
+    def test_reel_note_has_player_and_one_transcript_heading(self, generator, full_summary):
+        reel = ScrapedContent(
+            url="https://www.instagram.com/reel/AbC-1/?x=y", title="A Reel", author="someone",
+            content="## Transcript\n\nHello\n\n## Caption\n\nHi", content_type="instagram",
+            extra={"shortcode": "AbC-1"},
+        )
+        note = generator.generate_note(reel, full_summary)
+        assert 'src="https://www.instagram.com/p/AbC-1/embed/"' in note
+        assert "[Watch on Instagram](https://www.instagram.com/reel/AbC-1/)" in note
+        assert note.count("## Transcript") == 1
+
     def test_section_order(self, generator, scraped_article, full_summary):
         note = generator.generate_note(
             scraped_article, full_summary,
@@ -157,10 +168,30 @@ class TestNoteSections:
         )
         positions = {
             s: note.find(s)
-            for s in ["## Summary", "## Key Concepts", "## Action Items", "## Review Questions", "## Notes"]
+            for s in ["## Summary", "## Key Concepts", "## Action Items", "## Review Questions", "## Notes",
+                      "## Article"]
         }
         ordered = sorted(positions, key=positions.__getitem__)
-        assert ordered == ["## Summary", "## Key Concepts", "## Action Items", "## Review Questions", "## Notes"]
+        assert ordered == ["## Summary", "## Key Concepts", "## Action Items", "## Review Questions", "## Notes",
+                           "## Article"]
+        assert note.rstrip().endswith("Article content here")
+
+
+class TestFullText:
+    def test_video_full_text_is_the_transcript(self, generator, scraped_video, full_summary):
+        note = generator.generate_note(scraped_video, full_summary)
+        assert "## Transcript\nVideo transcript here" in note
+
+    def test_read_later_note_has_text_and_no_ai_sections(self, generator, scraped_article):
+        note = generator.generate_note(scraped_article, None, status="#ToRead")
+        assert "> **Status:** #ToRead" in note
+        assert "# Overview" not in note and "## Summary" not in note
+        assert "## Article\nArticle content here" in note
+
+    def test_partial_text_is_flagged(self, generator, scraped_article, full_summary):
+        scraped_article.extra["partial_text"] = True
+        note = generator.generate_note(scraped_article, full_summary)
+        assert "paywall teaser" in note
 
 
 # ── File saving ────────────────────────────────────────────────────────────────

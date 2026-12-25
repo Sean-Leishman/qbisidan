@@ -57,6 +57,7 @@ class Place:
     walk_s: float | None = None
     bike_s: float | None = None
     note: str | None = None      # why it is unplaced
+    city: str | None = None      # None = the configured city
 
 
 # ---------------------------------------------------------------- where "from me" is
@@ -195,6 +196,13 @@ def from_takeout(path) -> list[dict]:
     return items
 
 
+def from_summary(rows) -> list[Place]:
+    """The venues a summary named. A row that isn't a named local venue is dropped."""
+    text = lambda row, key: str(row.get(key) or "").strip() or None
+    return [Place(row["category"], text(row, "venue"), text(row, "area"), why=text(row, "why"), city=text(row, "city"))
+            for row in rows if isinstance(row, dict) and row.get("category") in LOCAL and text(row, "venue")]
+
+
 INBOX = Path("data/places_inbox.json")
 
 
@@ -234,7 +242,7 @@ def classify(items, classifier, cache_dir) -> list[Place]:
         p = known.get(key(it["text"]), {"category": "unsorted"})
         out.append(Place(p["category"], p.get("venue"), p.get("area"), text=it["text"],
                          url=it.get("url"), source=it.get("source", ""), why=p.get("why"),
-                         point=tuple(it["point"]) if it.get("point") else None))
+                         point=tuple(it["point"]) if it.get("point") else None, city=p.get("city")))
     return out
 
 
@@ -270,6 +278,12 @@ def same_name(wanted, found) -> bool:
     """
     a, b = _tokens(wanted), _tokens(found)
     return bool(a) and bool(b) and (a <= b or b <= a)
+
+
+def _is_address(wanted, result) -> bool:
+    """A venue named after its address ("69 Colebrooke Row") is on the map as a building, or
+    under its other name (The Bar With No Name). House number and street together are exact."""
+    return wanted[:1].isdigit() and f" {wanted.lower()} " in f" {result.get('display_name', '').replace(',', '').lower()} "
 
 
 def _point(result):
@@ -349,7 +363,7 @@ def geocode(place: Place, http: Http, *, city, country, home=None, region_km=30.
         place.note = f"geocoder unavailable ({type(error).__name__})"
         return
     venues = [r for r in results or []
-              if (r.get("category") or r.get("class")) in VENUE_CLASSES
+              if _is_address(place.venue, r) or (r.get("category") or r.get("class")) in VENUE_CLASSES
               and same_name(place.venue, r.get("name") or (r.get("display_name") or "").split(",")[0])]
     if not venues:
         place.note = f"couldn't find \u201c{place.venue}\u201d as a venue near {place.area or city}"
@@ -367,6 +381,15 @@ def geocode(place: Place, http: Http, *, city, country, home=None, region_km=30.
     others = {(round(lon, 2), round(lat, 2)) for lon, lat in map(_point, venues[1:])
               if km(place.point, (lon, lat)) > 1.0}
     place.ambiguous = len(others) + 1 if others else 0
+
+
+def pin(place: Place, pc, http: Http):
+    """Geocode one place where it says it is. Only one in your own city is searched for around
+    home: "The Royal Oak, Edinburgh" must not come back as a Royal Oak in London."""
+    if place.city and pc.city.lower() not in place.city.lower():
+        geocode(place, http, city=place.city, country="")
+    else:
+        geocode(place, http, city=pc.city, country=pc.country, home=resolve_point(pc.home), region_km=pc.region_km)
 
 
 def travel_times(places, home, http: Http):

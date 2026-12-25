@@ -2,7 +2,7 @@
 import logging
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from .agents.question_agent import QuestionAgent
@@ -19,7 +19,7 @@ from .scrapers.channel import StaleCookiesError
 from .scrapers.instagram_export import ExportNotFoundError, load_instagram_export
 from .search import VaultSearch, format_search_results
 from .summarizer import Summarizer
-from . import digest, redrill, todos
+from . import digest, morning, places, reading, redrill, todos
 from .teach_relay import RelayError, build_relay, messages_for_phone
 from .telegram_queue import TelegramMessage, TelegramQueue
 
@@ -43,6 +43,8 @@ class ProcessingResult:
     folder: str | None = None
     message: str | None = None
     error: str | None = None
+    places: list = field(default_factory=list)  # places.Place, named in it: offered as buttons
+    note: str | None = None  # file name without .md, for a link back from those places
 
 
 class Processor:
@@ -159,6 +161,8 @@ class Processor:
         "`/done <words>` — tick off a todo (a few words is enough)\n"
         "`/week` — This Week\n"
         "`/triage` — sort Inbox (also every Sunday 18:00)\n"
+        "`/sort` — go through saved reels, videos and articles\n"
+        "`/today` — the morning page again (sent daily from 08:00)\n"
         "`/digest` — this week's digest (also every Sunday 18:00, monthly on the 1st)\n"
         "`/drill` — re-drill due lesson gaps (nudge from 19:00 when any are due)\n"
         "`/teach <topic>` — a lesson with Claude; your messages go to it until `/teach stop`\n"
@@ -168,8 +172,12 @@ class Processor:
         "`/ai [claude:|chatgpt:] <pasted answer>` — 02 Sources/AI (one message, max 4096 chars)\n"
         "_voice note_ — transcribed, then like text (start with \"todo\" for Inbox)\n\n"
         "*Lists*\n"
-        "`/read <title or url>` — To Be Read\n"
-        "`/watch <title or url>` — To Be Watched\n\n"
+        "`/read <url>` — full text into the vault, tagged #ToRead (no AI)\n"
+        "`/readsum <url>` — same, plus the AI summary\n"
+        "`/read <title>` — To Be Read list\n"
+        "`/watch <title or url>` — To Be Watched\n"
+        "`/place <name>, <area>` — somewhere to go, on the places map\n"
+        "_(a reel, link or screenshot that names places gets a button for each)_\n\n"
         "*Daily Note*\n"
         "`/daily <text>` — ### Notes\n"
         "`/daily task <text>` — ### Tasks\n\n"
@@ -259,19 +267,17 @@ class Processor:
             self._summarizers[provider] = cached
         return cached
 
-    def _ensure_mentioned_sources(self, mentioned: list[dict], referencing_title: str) -> list[str]:
+    def _ensure_mentioned_sources(self, mentioned: list[dict], referencing_note: str) -> list[str]:
         """Create/update an entity note per book/magazine/paper/podcast the
         summarizer found explicitly named in the content, and return
         pre-resolved wikilinks for the referencing note's own "Mentioned
         sources" line — mirrors the resolved_tags idiom (resolve here, the
         generator only renders).
 
-        Note-ordering: uses `referencing_title` (== scraped.title, known
-        before the note is written) as the backlink target rather than the
-        note's eventual saved path, so the source note can be written before
-        the referencing note exists and no second write to the referencing
-        note is needed. This is the same "good enough" bare-title convention
-        write_channel_index already relies on elsewhere in this file.
+        `referencing_note` is the note's file name without .md. The bare title
+        is not enough: videos and reels are saved as "Author – Title", so a
+        title link points at nothing. The name is known before the note is
+        written, so the source note can still be written first.
         """
         resolved = []
         for src in mentioned or []:
@@ -282,20 +288,31 @@ class Processor:
                 title=title,
                 source_type=src.get("type") or "book",
                 author=src.get("author") or None,
-                referenced_by=referencing_title,
+                referenced_by=referencing_note,
             )
             resolved.append(self.linker._make_wikilink(path, path.stem))
         return resolved
 
     def _save_scraped(
-        self, scraped, user_notes: str | None, provider: str | None = None
+        self, scraped, user_notes: str | None, provider: str | None = None,
+        summarise: bool = True, status: str = "#Inbox",
     ) -> ProcessingResult:
         """Summarise pre-scraped content and write the vault note. Shared by URL + crawl paths.
 
         `provider` overrides the configured AI provider for this one item (crawl
         manifest per-video choice); None uses the config default.
+        summarise=False writes the full text only, with no AI call (/read).
         """
         url = scraped.url
+        if not summarise:
+            try:
+                file_path, folder = self.note_generator.save_note(scraped, None, user_notes, status=status)
+                logger.info(f"Created: {file_path}")
+                self.telegram.log_activity("read")
+                return ProcessingResult(url=url, success=True, title=scraped.title, folder=folder)
+            except Exception as e:
+                logger.exception(f"Error saving {url}")
+                return ProcessingResult(url=url, success=False, error=str(e))
         try:
             summarizer = self._summarizer_for(provider) if provider else self.summarizer
             summary = summarizer.summarize(scraped, user_notes=user_notes)
@@ -314,22 +331,30 @@ class Processor:
 
             resolved_tags = self.linker.resolve_tags(summary.tags)
             related_links = self.linker.find_related_notes(summary.key_concepts, summary.tags)
-            resolved_sources = self._ensure_mentioned_sources(summary.mentioned_sources, scraped.title)
+            resolved_sources = self._ensure_mentioned_sources(
+                summary.mentioned_sources,
+                self.note_generator._generate_filename(scraped).removesuffix(".md"),
+            )
             folder_override = self._get_folder_for_content(scraped, summary)
 
             file_path, folder = self.note_generator.save_note(
                 scraped, summary, user_notes, related_links, folder_override,
                 resolved_tags=resolved_tags,
                 resolved_sources=resolved_sources,
+                status=status,
             )
             logger.info(f"Created: {file_path}")
             self.telegram.log_activity("note")
-            return ProcessingResult(url=url, success=True, title=scraped.title, folder=folder)
+            return ProcessingResult(url=url, success=True, title=scraped.title, folder=folder,
+                                    places=places.from_summary(summary.places), note=file_path.stem)
         except Exception as e:
             logger.exception(f"Error saving scraped content for {url}")
             return ProcessingResult(url=url, success=False, error=str(e))
 
-    def _process_url(self, cmd: ParsedCommand, message: TelegramMessage) -> ProcessingResult:
+    def _process_url(
+        self, cmd: ParsedCommand, message: TelegramMessage,
+        summarise: bool = True, status: str = "#Inbox",
+    ) -> ProcessingResult:
         """Full bookmark pipeline: scrape → summarise → create note."""
         url = cmd.url
         logger.info(f"Processing URL: {url}")
@@ -355,7 +380,7 @@ class Processor:
             logger.exception(f"Error scraping {url}")
             return ProcessingResult(url=url, success=False, error=str(e))
 
-        return self._save_scraped(scraped, cmd.user_notes)
+        return self._save_scraped(scraped, cmd.user_notes, summarise=summarise, status=status)
 
     def _process_todo_inbox(self, cmd: ParsedCommand, _: TelegramMessage) -> ProcessingResult:
         """/todo (no date) → 08 Trackers/Inbox.md"""
@@ -390,8 +415,10 @@ class Processor:
             logger.exception("Error processing someday")
             return ProcessingResult(url=None, success=False, error=str(e))
 
-    def _process_read(self, cmd: ParsedCommand, _: TelegramMessage) -> ProcessingResult:
-        """/read → 08 Trackers/To Be Read.md"""
+    def _process_read(self, cmd: ParsedCommand, message: TelegramMessage) -> ProcessingResult:
+        """/read <url> → full-text note tagged #ToRead, no AI. /read <title> → 08 Trackers/To Be Read.md"""
+        if cmd.url:
+            return self._process_url(cmd, message, summarise=False, status="#ToRead")
         try:
             self.vault_writer.append_to_read(cmd.text)
             self.telegram.log_activity("read")
@@ -399,6 +426,32 @@ class Processor:
         except Exception as e:
             logger.exception("Error processing read")
             return ProcessingResult(url=None, success=False, error=str(e))
+
+    def _process_readsum(self, cmd: ParsedCommand, message: TelegramMessage) -> ProcessingResult:
+        """/readsum <url> → full text + AI summary, tagged #ToRead."""
+        if not cmd.url:
+            return ProcessingResult(url=None, success=True, message="Usage: `/readsum <url>`")
+        return self._process_url(cmd, message, status="#ToRead")
+
+    def _maybe_watch_later(self) -> None:
+        """Once an hour: bookmark anything new on the Watch Later playlist (youtube.watch_later_url)."""
+        from datetime import date, datetime
+        url = self.config.youtube.watch_later_url
+        hour = datetime.now().strftime("%Y-%m-%dT%H")
+        if not url or self.telegram.get_flag("watch_later_hour") == hour:
+            return
+        self.telegram.set_flag("watch_later_hour", hour)  # before acting: a crash must not re-run every 5 min
+        result = self.run_backfill(url, topic="", write_index=False)
+        if result.success and result.message and result.message.startswith("Nothing new"):
+            return
+        chat = self.config.telegram.allowed_chat_ids[0] if self.config.telegram.allowed_chat_ids else None
+        if not result.success:
+            logger.warning(f"Watch Later: {result.error}")
+            if self.telegram.get_flag("watch_later_error_day") == date.today().isoformat():
+                return  # once a day is enough to notice it's broken
+            self.telegram.set_flag("watch_later_error_day", date.today().isoformat())
+        if chat:
+            self.telegram.send_notification(chat, _md(result.message or f"Watch Later failed: {result.error}"))
 
     def _process_watch(self, cmd: ParsedCommand, _: TelegramMessage) -> ProcessingResult:
         """/watch → 08 Trackers/To Be Watched.md"""
@@ -605,6 +658,7 @@ class Processor:
         date_from=None,
         date_to=None,
         max_items: int | None = None,
+        write_index: bool = True,
     ) -> ProcessingResult:
         """Generic crawl engine: topic-filter -> dedupe vs vault -> scrape ->
         summarise -> write note -> resumable state -> index note.
@@ -788,20 +842,24 @@ class Processor:
             except Exception:
                 logger.exception("Progress callback raised at completion")
 
-        index_path = self.vault_writer.write_channel_index(
-            channel_name=display_name,
-            date_from=date_from,
-            date_to=date_to,
-            topic=topic,
-            note_titles=state.created_titles,
-            skipped=state.skipped_titles,
-        )
         summary = (
             f"Crawl done for {display_name}: {len(state.created_titles)} new, "
             f"{len(state.skipped_titles)} skipped, "
             f"{len(state.filtered_out_ids)} filtered out, "
-            f"{len(state.errors)} failed.\nIndex: `{index_path.name}`"
+            f"{len(state.errors)} failed."
         )
+        # The index lists one run's notes, so a playlist polled every hour would keep
+        # overwriting it with just the latest few.
+        if write_index:
+            index_path = self.vault_writer.write_channel_index(
+                channel_name=display_name,
+                date_from=date_from,
+                date_to=date_to,
+                topic=topic,
+                note_titles=state.created_titles,
+                skipped=state.skipped_titles,
+            )
+            summary += f"\nIndex: `{index_path.name}`"
         if capped_count:
             summary += f"\nCapped at {cap} items this run — {capped_count} more remain; resume to continue."
         # Clear state only once every item is done; a capped run keeps it so
@@ -903,6 +961,7 @@ class Processor:
         resume: bool = True,
         chat_id: int | None = None,
         max_items: int | None = None,
+        write_index: bool = True,
     ) -> ProcessingResult:
         """Backfill a large saved/liked history through the same run_crawl
         engine /crawl uses.
@@ -915,7 +974,7 @@ class Processor:
         a plain backfill with no explicit topic still filters down to what the
         user actually cares about.
         """
-        topic = topic or self.config.interests.render()
+        topic = self.config.interests.render() if topic is None else topic  # "" = keep everything
 
         if source.startswith("instagram:"):
             kind = source.split(":", 1)[1]
@@ -968,6 +1027,7 @@ class Processor:
             date_from=date_from,
             date_to=date_to,
             max_items=max_items if max_items is not None else self.config.backfill.max_items,
+            write_index=write_index,
         )
         if result.url is None:
             result.url = source
@@ -1123,9 +1183,16 @@ class Processor:
                 break
 
     def _handle_tap(self, chat_id: int, message_id: int, data: str) -> bool:
-        """Route a button tap by its prefix: rd: re-drills, dn:/tg: todos. True when the card is finished."""
+        """Route a button tap by its prefix: rd: re-drills, rr: reading, sr: /sort, pl: places, dn:/tg: todos.
+        True when the card is finished."""
         if data.startswith("rd:"):
             return self._handle_drill_tap(chat_id, message_id, data)
+        if data.startswith("rr:"):
+            return self._handle_reading_tap(chat_id, message_id, data)
+        if data.startswith("sr:"):
+            return self._handle_sort_tap(chat_id, message_id, data)
+        if data.startswith("pl:"):
+            return self._handle_place_tap(chat_id, message_id, data)
         return self._handle_todo_tap(chat_id, message_id, data)
 
     def _handle_todo_tap(self, chat_id: int, message_id: int, data: str) -> bool:
@@ -1344,6 +1411,243 @@ class Processor:
         self.telegram.edit_message(chat_id, message_id, *card)
         return not card[1]
 
+    # ── Daily reading digest ───────────────────────────────────────────────────
+
+    def _maybe_reading_digest(self, now=None) -> None:
+        """From 08:00, once a day: the morning page."""
+        from datetime import datetime
+        now = now or datetime.now()
+        if now.hour < 8 or not self.config.telegram.allowed_chat_ids:
+            return
+        today = now.date()
+        if self.telegram.get_flag("reading_digest") == today.isoformat():
+            return
+        self.telegram.set_flag("reading_digest", today.isoformat())  # before sending: a crash must not re-send every 5 min
+        self._send_today(self.config.telegram.allowed_chat_ids[0], today)
+
+    def _process_today(self, cmd: ParsedCommand, message: TelegramMessage) -> ProcessingResult:
+        from datetime import date
+        self._send_today(message.chat_id, date.today())
+        return ProcessingResult(url=None, success=True)
+
+    def _send_today(self, chat_id: int, today) -> None:
+        """Send the morning page and write it to the vault. Asking again the same day repeats it."""
+        vault = self.vault_writer.vault_path
+        day = self.telegram.get_flag("today") or {}
+        if day.get("date") != today.isoformat():
+            day = self._gather_today(today)
+            self.telegram.set_flag("today", day)
+        board = vault / morning.BOARD
+        sections = [tuple(s) for s in day["words"]] + [s for s in (
+            morning.to_update(self.vault_writer.read_tracker("d"),
+                              board.read_text(encoding="utf-8") if board.exists() else "", today),
+            morning.revisit(vault, today),
+        ) if s]
+        if sections:
+            text = f"*{today:%A} {today.day} {today:%B}*\n\n" + "\n\n".join(
+                f"*{title}*\n" + _md(re.sub(r"\[\[(.+?)\]\]", r"\1", "\n".join(lines))) for title, lines in sections)
+            if day["answer"]:
+                self.telegram.send_buttons(chat_id, text, [[{"text": "Show answer", "callback_data": f"rr:{day['date']}:a"}]])
+            else:
+                self.telegram.send_notification(chat_id, text)
+        if day["answer"]:
+            sections.append(("Answer", ["> [!question]- Show", f"> {day['answer']}"]))
+        due = self._drill_due() if not day["answer"] else []
+        if due:
+            item = reading.rotate(due, 1, today)[0]
+            self.telegram.send_buttons(chat_id, *self._drill_card(item, [item]))  # not the backlog total
+            question = redrill.cached_qa(item, self.redrill_agent, self.REDRILL_CACHE)["question"]
+            sections.append(("Question", [question, "Answer it on your phone with `/drill`."]))
+        self._send_reading(chat_id, today, day)
+        sections.append(("Reading", [
+            *(f"- [[{p['stem']}]]" for p in day["picks"]), *(f"- Book: {b}" for b in day["books"]),
+            *(f"- Suggested: {reading.rec_line(r)}. {r['why']}" for r in day["recs"]),
+            "", "Everything still to sort: [[Sort.base|Sort]], or `/sort` on your phone."]))
+        self.vault_writer.write_today(morning.page(sections, today))
+
+    def _gather_today(self, today) -> dict:
+        """What is fetched or generated once a day, so /today repeats the same page."""
+        vault = self.vault_writer.vault_path
+        saved = reading.saved_items(vault)
+        tbr = vault / reading.TBR
+        unread, finished = reading.books(tbr.read_text(encoding="utf-8") if tbr.exists() else "")
+        recs = []
+        try:
+            draft = self._digest_agent().draft(reading.build_prompt(finished, unread, saved))
+            recs = reading.clean_recs(draft, unread + finished + [s.title for s in saved])
+        except Exception:
+            logger.exception("Reading recommendations failed")  # the picks still go out
+        words = [morning.poem(today), morning.quote(today)]
+        # Weekdays ask a due re-drill, a question from the user's own lessons; otherwise it's trivia.
+        quiz = morning.trivia(today) if today.weekday() >= 5 or not self._drill_due() else None
+        if quiz:
+            words.append(quiz[0])
+        return {"date": today.isoformat(), "words": [w for w in words if w], "answer": quiz[1] if quiz else "",
+                "picks": [{"stem": s.path.stem, "title": s.title, "kind": s.kind, "url": s.url}
+                          for s in reading.rotate(saved, reading.SAVED_PICKS, today)],
+                "books": [b.strip("* ") for b in reading.rotate(unread, 1, today)], "recs": recs}
+
+    def _send_reading(self, chat_id: int, today, day: dict) -> None:
+        lines = [f"*Reading for {today:%a %d %b}*"]
+        if day["picks"] or day["books"]:
+            lines += ["", "_From your queue_"]
+        for p in day["picks"]:
+            lines.append(f"\u2022 {_md(p['title'])} \u00b7 {p['kind']}" + (f"\n  {_md(p['url'])}" if p["url"] else ""))
+        lines += [f"\u2022 Book: {_md(b)}" for b in day["books"]]
+        if day["recs"]:
+            lines += ["", "_For you_ (suggested by the model from your lists, not checked)"]
+            lines += [f"{i}. *{_md(r['title'])}*" + (f" \u2014 {_md(r['author'])}" if r["author"] else "")
+                      + f": {_md(r['why'])}" for i, r in enumerate(day["recs"], 1)]
+        if len(lines) == 1:
+            return  # nothing saved, no books, no recs
+        lines += ["", "`/sort` to go through what you've captured"]
+        self.telegram.send_buttons(chat_id, "\n".join(lines), self._reading_keyboard(day))
+
+    @staticmethod
+    def _reading_keyboard(day: dict) -> list[list[dict]]:
+        b = lambda label, act: [{"text": label, "callback_data": f"rr:{day['date']}:{act}"}]
+        return ([b(f"\u2705 Done: {p['title'][:40]}", f"p{i}") for i, p in enumerate(day["picks"]) if not p.get("done")]
+                + [b(f"+ To Be Read: {r['title'][:40]}", str(i)) for i, r in enumerate(day["recs"]) if not r.get("added")])
+
+    def _handle_reading_tap(self, chat_id: int, message_id: int, data: str) -> bool:
+        """A tap on the morning page: show the answer, mark a pick done, or keep a recommendation."""
+        _, date_, act = (data.split(":") + ["", ""])[:3]
+        day = self.telegram.get_flag("today") or {}
+        items = day.get("picks" if act.startswith("p") else "recs", [])
+        index = act.removeprefix("p")
+        if day.get("date") != date_ or not (act == "a" or index.isdigit() and int(index) < len(items)):
+            self.telegram.send_notification(chat_id, "That button is from an older morning page.")
+            return True
+        if act == "a":
+            self.telegram.send_notification(chat_id, f"Answer: {_md(day['answer'])}")
+            return True
+        item = items[int(index)]
+        if act.startswith("p") and not item.get("done"):
+            item["done"] = True
+            for s in reading.saved_items(self.vault_writer.vault_path):
+                if s.path.stem == item["stem"]:
+                    self.vault_writer.set_status(s.path, "#Done")
+        elif not act.startswith("p") and not item.get("added"):
+            item["added"] = True
+            self.vault_writer.append_to_read(reading.rec_line(item))
+            self.telegram.send_notification(chat_id, f"Added to To Be Read: {_md(reading.rec_line(item))}")
+        self.telegram.set_flag("today", day)
+        self.telegram.edit_message_reply_markup(chat_id, message_id, self._reading_keyboard(day))
+        return True
+
+    # ── Places: a reel names five bars, you tap the ones you'd go to ────────────
+
+    OFFERS_KEPT = 20  # messages whose place buttons still work
+
+    def _offer_places(self, chat_id: int, found: list[places.Place], note: str | None) -> None:
+        offers = self.telegram.get_flag("place_offers") or []
+        offer = {"id": offers[-1]["id"] + 1 if offers else 1, "note": note, "places": [asdict(p) for p in found]}
+        self.telegram.set_flag("place_offers", [*offers, offer][-self.OFFERS_KEPT:])
+        names = [f"\u2022 *{_md(p.venue)}*" + (f", {_md(p.area)}" if p.area else "") for p in found]
+        text = "\n".join(name + (f": {_md(p.why)}" if p.why else "") for name, p in zip(names, found, strict=True))
+        if len(text) > 4000:  # Telegram refuses a message over 4096 characters, buttons and all
+            text = "\n".join(names)
+        self.telegram.send_buttons(chat_id, "Want to go?\n" + text, self._places_keyboard(offer))
+
+    @staticmethod
+    def _places_keyboard(offer: dict) -> list[list[dict]]:
+        return [[{"text": f"+ {p['venue'][:40]}", "callback_data": f"pl:{offer['id']}:{i}"}]
+                for i, p in enumerate(offer["places"]) if not p.get("saved")]
+
+    def _handle_place_tap(self, chat_id: int, message_id: int, data: str) -> bool:
+        _, offer_id, index = data.split(":")
+        offers = self.telegram.get_flag("place_offers") or []
+        offer = next((o for o in offers if str(o["id"]) == offer_id), None)
+        if offer is None:
+            self.telegram.send_notification(chat_id, "That button is too old. Add it with `/place <name>, <area>`.")
+            return True
+        row = offer["places"][int(index)]
+        if not row.get("saved"):
+            self.telegram.send_notification(chat_id, self._save_place(places.Place(**row), offer["note"]))
+            row["saved"] = True
+            self.telegram.set_flag("place_offers", offers)
+        self.telegram.edit_message_reply_markup(chat_id, message_id, self._places_keyboard(offer))
+        return True
+
+    def _save_place(self, place: places.Place, note: str | None = None) -> str:
+        """Pin it and write its note. The reply says where the pin landed, so a wrong one shows."""
+        places.pin(place, self.config.places, places.Http(".cache/places/http"))
+        path = self.vault_writer.ensure_place_note(place, referenced_by=note)
+        if not place.point:
+            return f"\U0001f4cd Saved *{_md(path.stem)}* without a pin: {_md(place.note)}."
+        check = f"\n{place.ambiguous} places share this name, so check the pin." if place.ambiguous else ""
+        return f"\U0001f4cd Saved *{_md(path.stem)}*\n{_md(place.found_as)}{check}"
+
+    def _classify_place(self, item: dict) -> places.Place:
+        from .agents.place_classifier import PlaceClassifierAgent
+        classifier = PlaceClassifierAgent(provider=self.config.ai.provider, api_key=self.config.ai.api_key,
+                                          model=self.config.ai.model, max_tokens=2048)
+        return places.classify([item], classifier, Path(".cache/places"))[0]
+
+    def _process_place(self, cmd: ParsedCommand, _: TelegramMessage) -> ProcessingResult:
+        """/place Jazu, Deptford: never too loud to talk → 02 Sources/Places/Jazu.md"""
+        if not cmd.text:
+            return ProcessingResult(url=None, success=True, message="Which place? `/place <name>, <area>`")
+        place = self._classify_place({"text": cmd.text})
+        if place.category == "unsorted":
+            return ProcessingResult(url=None, success=False, error="couldn't read that just now")
+        if not place.venue:
+            return ProcessingResult(url=None, success=True, message="I couldn't tell which place that is. Try `/place <name>, <area>`")
+        return ProcessingResult(url=None, success=True, message=self._save_place(place))
+
+    # ── /sort: captured links still marked #Inbox ──────────────────────────────
+    # Stateless like triage: a button is "sr:<act>:<pos>:<keys>", 8 characters per note.
+
+    SORT_BATCH = 6  # as many keys as Telegram's 64-byte button data holds
+    SUGGESTED = {"act": "act on it", "watch": "watch or read it"}
+
+    def _process_sort(self, cmd: ParsedCommand, message: TelegramMessage) -> ProcessingResult:
+        card = self._sort_card(0)
+        if card:
+            self._send_card_and_wait(message.chat_id, *card)
+            return ProcessingResult(url=None, success=True)
+        return ProcessingResult(url=None, success=True, message="Nothing to sort.")
+
+    def _sort_card(self, pos: int):
+        """(text, keyboard) at pos: one note, or a batch of those suggested as done. None at the end."""
+        items = reading.to_sort(self.vault_writer.vault_path)[pos:]
+        if not items:
+            return None
+        b = lambda label, act, *notes: {"text": label, "callback_data": f"sr:{act}:{pos}:{''.join(n.key for n in notes)}"}
+        if items[0].suggested == "done":
+            batch = items[:self.SORT_BATCH]
+            lines = [f"{i}. *{_md(n.path.stem)}*" + (f"\n{_md(n.why)}" if n.why else "") for i, n in enumerate(batch, 1)]
+            keep = [b(f"Keep {i}", "l", n) for i, n in enumerate(batch, 1)]
+            return ("*Suggested as done*\nKeep any you want to come back to, then mark the rest.\n\n" + "\n\n".join(lines),
+                    [keep[:3], keep[3:], [b("\u2705 Mark these done", "x", *batch), b("\u23ed Skip", "k", *batch)]])
+        n = items[0]
+        text = f"*{_md(n.path.stem)}*\n\n{_show(n.summary, 500)}"
+        if n.suggested:
+            text += f"\n\n*Suggested:* {self.SUGGESTED[n.suggested]}" + (f". {_md(n.why)}" if n.why else "")
+        return (text + (f"\n\n{_md(n.url)}" if n.url else ""),
+                [[b("\U0001f4cc To do", "t", n), b("\U0001f4d6 Later", "l", n)],
+                 [b("\u2705 Done", "x", n), b("\u23ed Skip", "k", n)]])
+
+    def _handle_sort_tap(self, chat_id: int, message_id: int, data: str) -> bool:
+        """Apply one tap and redraw the card. True when there is nothing left."""
+        try:
+            _, act, pos, keys = data.split(":")
+            pos, keys = int(pos), [keys[i:i + 8] for i in range(0, len(keys), 8)]
+        except ValueError:
+            return False
+        if act == "k":
+            pos += len(keys)
+        else:
+            for n in reading.to_sort(self.vault_writer.vault_path):
+                if n.key not in keys:
+                    continue  # including one already sorted by an earlier tap
+                if act == "t":
+                    self.vault_writer.append_to_inbox(f"{n.why or 'Follow up'} [[{n.path.stem}]]")
+                self.vault_writer.set_status(n.path, "#ToRead" if act == "l" else "#Done")
+        card = self._sort_card(pos)
+        self.telegram.edit_message(chat_id, message_id, *(card or ("That's everything. `/sort` shows any you skipped.", [])))
+        return card is None
+
     def _maybe_redrill_nudge(self, now=None) -> None:
         """From 19:00, once a day, if anything is due: one message pointing at /drill."""
         from datetime import datetime
@@ -1430,6 +1734,8 @@ class Processor:
         "done": "_process_done",
         "week": "_process_week",
         "triage": "_process_triage",
+        "sort": "_process_sort",
+        "today": "_process_today",
         "digest": "_process_digest",
         "drill": "_process_drill",
         "teach": "_process_teach",
@@ -1438,7 +1744,9 @@ class Processor:
         "todo_deadline": "_process_todo_deadline",
         "someday": "_process_someday",
         "read": "_process_read",
+        "readsum": "_process_readsum",
         "watch": "_process_watch",
+        "place": "_process_place",
         "fleeting_note": "_process_fleeting_note",
         "daily_note": "_process_daily_note",
         "daily_task": "_process_daily_task",
@@ -1499,16 +1807,16 @@ class Processor:
                 retrying = message.attempts + 1 < MAX_ATTEMPTS
                 error = _md(result.error or "Unknown error") + ("\n_Will retry next run._" if retrying else "")
                 self.telegram.send_error(message.chat_id, _md(message.text[:100]), error)
+        if result.places:
+            self._offer_places(message.chat_id, result.places, result.note)
 
         return result
 
     def _process_screenshot(self, message: TelegramMessage) -> ProcessingResult:
         """A screenshot sent to the bot: read it, keep it for the places map, say what it was."""
         from datetime import date
-        from pathlib import Path
 
-        from .agents.place_classifier import PlaceClassifierAgent
-        from .places import LOCAL, add_to_inbox, classify
+        from .places import LOCAL, add_to_inbox
         from .scrapers.screenshot import ScreenshotReader
 
         try:
@@ -1524,10 +1832,9 @@ class Processor:
                 "source": "Screenshot", "saved": date.today().isoformat()}
         add_to_inbox(item)  # kept before classifying: a classifier failure must not lose it
 
-        classifier = PlaceClassifierAgent(provider=self.config.ai.provider, api_key=self.config.ai.api_key,
-                                          model=self.config.ai.model, max_tokens=2048)
-        place = classify([item], classifier, Path(".cache/places"))[0]
-        return ProcessingResult(url=None, success=True, message=_screenshot_reply(place, LOCAL))
+        place = self._classify_place(item)
+        return ProcessingResult(url=None, success=True, message=_screenshot_reply(place, LOCAL),
+                                places=[place] if place.category in LOCAL and place.venue else [])
 
     def _process_voice(self, message: TelegramMessage) -> ProcessingResult:
         """A voice note: transcribe it, then handle it as if typed. A spoken leading "todo"
@@ -1594,16 +1901,19 @@ class Processor:
         except Exception:
             logger.exception("Re-drill nudge failed")  # never let it block message processing
         try:
+            self._maybe_reading_digest()
+        except Exception:
+            logger.exception("Reading digest failed")  # never let it block message processing
+        try:
             self._deliver_teach_replies(self.teach_relay.take())  # replies that outlasted their wait
         except Exception:
             logger.exception("Delivering teach replies failed")
 
+        results = []
         if not messages:
             logger.info("No pending messages to process")
-            return []
-
-        logger.info(f"Found {len(messages)} messages to process")
-        results = []
+        else:
+            logger.info(f"Found {len(messages)} messages to process")
         for m in messages:
             try:
                 result = self.process_message(m)
@@ -1615,8 +1925,13 @@ class Processor:
                 self.telegram.requeue(m)
             results.append(result)
 
-        successful = sum(1 for r in results if r.success)
-        logger.info(f"Processed {len(results)}: {successful} ok, {len(results) - successful} failed")
+        if results:
+            successful = sum(1 for r in results if r.success)
+            logger.info(f"Processed {len(results)}: {successful} ok, {len(results) - successful} failed")
+        try:  # last: it can take minutes, and messages shouldn't wait for it
+            self._maybe_watch_later()
+        except Exception:
+            logger.exception("Watch Later crawl failed")
         return results
 
 
@@ -1639,7 +1954,7 @@ def _md(text: str) -> str:
 def _screenshot_reply(place, local) -> str:
     why = f" — _{_md(place.why)}_" if place.why else ""
     if place.category in local and place.venue:
-        return f"📍 Saved *{_md(place.venue)}* ({place.category}){why}. On the places map next build."
+        return f"📍 That's *{_md(place.venue)}* ({place.category}){why}."
     if place.category in local:
         return (f"📍 Saved as {place.category}{why}, but I couldn't read *which* place — "
                 "it'll be on the unplaced list with the reason.")

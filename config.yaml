@@ -7,7 +7,7 @@ telegram:
   send_notifications: true
 
 ai:
-  provider: "anthropic"  # "groq", "gemini", or "anthropic". Reels, voice notes and screenshots use Gemini regardless.
+  provider: "gemini"  # TEMP until ANTHROPIC_API_KEY is in .env, then set "anthropic". "groq", "gemini", or "anthropic". Reels, voice notes and screenshots use Gemini regardless.
 
   # Groq (free tier - recommended)
   groq_api_key: "${GROQ_API_KEY}"
@@ -61,6 +61,9 @@ youtube:
   # Blank: the bot reads an unlisted playlist, which needs no cookies. Set this
   # only to read Watch Later / Liked / private playlists.
   cookies_file: ""
+  # Playlist bookmarked automatically once an hour (summary + transcript, no topic
+  # filter). Paste the unlisted Watch Later playlist's URL. Blank: off.
+  watch_later_url: ""
 
 instagram:
   # Path to a Netscape-format cookies.txt for reels that need a logged-in

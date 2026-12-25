@@ -11,6 +11,8 @@ logger = logging.getLogger(__name__)
 class QuestionAgent(BaseAgent):
     """Generates Socratic review questions from video summaries."""
 
+    THINKING_BUDGET = 0  # thinking used up the whole reply; see BaseAgent._call_gemini
+
     PROMPT = """You are generating review questions for a video I just watched.
 
 Your goal: help me deeply engage with and retain the material through thoughtful questions.

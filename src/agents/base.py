@@ -64,12 +64,13 @@ class BaseAgent:
     def _call_gemini(self, prompt: str) -> str:
         try:
             from google.genai import types
-            config = {"max_output_tokens": self.max_tokens}
-            # Thinking tokens share the output budget. A subclass doing a mechanical task sets
+            # Thinking tokens share the output budget: a post naming 39 places spent 7,862 of 8,192
+            # on thoughts, and the answer was cut off before its JSON. A subclass doing a mechanical task sets
             # THINKING_BUDGET = 0: the place classifier spent 3,486 thought tokens to emit 284
             # tokens of JSON, and on longer batches the thoughts crowded the answer out of
             # max_output_tokens and truncated it mid-array.
             budget = getattr(self, "THINKING_BUDGET", None)
+            config = {"max_output_tokens": self.max_tokens + (0 if budget == 0 else self.THINKING_HEADROOM)}
             if budget is not None:
                 config["thinking_config"] = types.ThinkingConfig(thinking_budget=budget)
             # A classifier should give the same answer twice: re-classifying flipped The
@@ -91,7 +92,7 @@ class BaseAgent:
     # budget sized for the answer alone (8192 for summaries, 512 for the filters) can be spent
     # before the answer starts. Streaming keeps the larger ceiling clear of request timeouts;
     # only tokens actually produced are billed.
-    ANTHROPIC_THINKING_HEADROOM = 16_000
+    THINKING_HEADROOM = 16_000
 
     def _anthropic_effort(self) -> str:
         """A subclass can set EFFORT; one that turned Gemini thinking off is mechanical work."""
@@ -109,7 +110,7 @@ class BaseAgent:
             # Claude models reject non-default sampling parameters.
             with self.client.beta.messages.stream(
                 model=self.model,
-                max_tokens=self.max_tokens + self.ANTHROPIC_THINKING_HEADROOM,
+                max_tokens=self.max_tokens + self.THINKING_HEADROOM,
                 messages=[{"role": "user", "content": prompt}],
                 output_config={"effort": self._anthropic_effort()},
                 betas=["server-side-fallback-2026-07-01"],

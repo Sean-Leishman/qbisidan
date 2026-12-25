@@ -54,8 +54,11 @@ python main.py --test URL    # test with a specific URL
 | `/todo <text>` | `08 Trackers/Inbox.md` | Unsorted capture, triage later |
 | `/todo <text> @<date>` | `08 Trackers/Deadlines.md` | Parsed due date |
 | `/someday <text>` | `08 Trackers/Someday.md` | No urgency, park it |
-| `/read <url or title>` | `08 Trackers/To Be Read.md` | Book / article reading list |
+| `/read <url>` | `02 Sources/Articles/` (or `Videos/`), `#ToRead` | Full text as markdown to read later, no AI. PDFs work; thin pages retry as Googlebot, then Wayback Machine, then Jina Reader |
+| `/readsum <url>` | same, `#ToRead` | Full text plus the AI summary |
+| `/read <title>` | `08 Trackers/To Be Read.md` | Book reading list |
 | `/watch <url or title>` | `08 Trackers/To Be Watched.md` | Video / film watch list |
+| `/place <name>, <area>` | `02 Sources/Places/<name>.md` | Somewhere to go. A link, reel or screenshot that names places gets a button for each. `08 Trackers/Places.base` lists and maps them (the map needs Obsidian's Maps plugin) |
 | `/note <text>` | `01 Fleeting Notes/<auto-title>.md` | Research capture, new file |
 | `/note <url>` | `01 Fleeting Notes/<auto-title>.md` | Raw link, no AI processing |
 | `/teach <topic>` | Claude Code in tmux | A `/teach` lesson from the phone; `/teach stop`, `/teach screen` |
@@ -253,7 +256,7 @@ Telegram message
       ├─ /help           ──► Telegram reply (command reference)              │
       ├─ /todo           ──► VaultWriter.append_to_inbox / append_to_deadlines│
       ├─ /someday        ──► VaultWriter.append_to_someday                    │
-      ├─ /read           ──► VaultWriter.append_to_read                       │
+      ├─ /read <title>   ──► VaultWriter.append_to_read                       │
       ├─ /watch          ──► VaultWriter.append_to_watch                      │
       ├─ /note           ──► VaultWriter.create_fleeting_note                 │
       ├─ /daily          ──► VaultWriter.append_to_daily_note / _task         │

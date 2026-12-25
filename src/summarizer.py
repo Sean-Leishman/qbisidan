@@ -1,10 +1,13 @@
 """AI summarization using Groq, Google Gemini, or Claude API."""
 import json
+import logging
 import re
 from dataclasses import dataclass, field
 
 from .agents.base import BaseAgent
 from .scrapers.base import ScrapedContent
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -19,6 +22,7 @@ class SummaryResult:
     key_concepts: list[str] = field(default_factory=list)
     content_truncated: bool = False
     mentioned_sources: list[dict] = field(default_factory=list)
+    places: list[dict] = field(default_factory=list)  # venues worth going to, by name
     title: str | None = None  # AI title; used where the source has none (Instagram's "Video by X")
 
 
@@ -133,6 +137,44 @@ Write the summary now, then provide structured metadata.
 
 {structured_extraction_prompt}"""
 
+    REEL_PROMPT = """You are writing a short note on an Instagram reel for someone who saved it for its ideas.
+
+Use ONLY what is said, shown or captioned in the reel. Never add examples, tools, numbers, causes or advice of your own. A short reel gets a short note.
+
+Write exactly this, with no other headings:
+
+2–3 plain sentences: what the reel says and the point it makes. No heading above them.
+
+## Ideas
+- **The idea in a few words.** The claim as the speaker makes it, with their reason, example or number.
+(One bullet per distinct idea. A thin reel may have only one.)
+
+## Shown
+1–3 sentences on what the pictures add to the words: a prompt, chart, interface, place, technique or claim that is shown but not said. Quote useful on-screen text. If it is only someone talking over stock clips, say so in one short sentence.
+
+## References
+- **Name** (what it is): what the reel says or shows about it.
+(Every book, article, paper, person, tool, company, repo, place or account the reel names or shows as part of its point. Not the creator, and not background clutter. Give a link only if it appears in the reel or caption; never guess one. Leave the whole section out if there are none.)
+
+## Sentiment
+1–2 sentences: the speaker's attitude to the subject, how sure they sound and what that rests on (first-hand, hearsay, someone else's article), and whether they are selling something.
+
+Never call a product, model or event fictional or fake because you don't recognise it: it may be newer than your training.
+
+In the metadata, action_items holds only steps the speaker tells viewers to take. Leave out "follow" and "comment". An empty list is normal.
+
+Title: {title}
+Author: {author}
+{user_notes_section}
+{existing_notes_section}
+
+Reel:
+{content}
+
+Write the note now, then provide structured metadata.
+
+{structured_extraction_prompt}"""
+
     STRUCTURED_EXTRACTION = """
 After your summary, extract metadata as JSON at the very end enclosed in ```json fences:
 
@@ -144,7 +186,8 @@ After your summary, extract metadata as JSON at the very end enclosed in ```json
   "action_items": [],
   "review_questions": [],
   "key_concepts": [],
-  "mentioned_sources": []
+  "mentioned_sources": [],
+  "places": []
 }}
 ```
 
@@ -174,7 +217,16 @@ mentioned_sources:
 - Books, magazines, papers, or podcasts that are explicitly NAMED in the content
 - Do NOT infer, guess, suggest related reading, or hallucinate an author — only what is actually named
 - Each item: {{"title": "...", "type": "book|magazine|paper|podcast", "author": "..."}} (omit author if not stated)
-- An empty list is the correct, common answer when nothing is named"""
+- An empty list is the correct, common answer when nothing is named
+
+places:
+- Restaurants, pubs, bars, cafes, clubs, venues and things to do that the content recommends going to, each by its own name. List every one, however many: a "40 best" post gives 40. Not cities or countries, and not a place only mentioned in passing
+- Each item: {{"venue": "...", "category": "pub|nightlife|food|activity", "area": "...", "city": "...", "why": "..."}}
+- category: pub = a pub or bar mainly for drinking; nightlife = clubs, late venues, gigs; food = restaurants, cafes, bakeries, markets; activity = anything else to do
+- venue: the name as written on screen or in the caption when speech and text differ. Turn a handle into the name only when it is plain ("@theroyaloakhackney" is The Royal Oak)
+- area (neighbourhood) and city: only if said or shown, else null
+- why: at most 12 words, only from the content, else null
+- An empty list is the correct, common answer"""
 
     def __init__(
         self,
@@ -245,6 +297,7 @@ mentioned_sources:
     def _parse_structured_response(self, response: str) -> SummaryResult:
         data, summary = self._extract_json_from_response(response)
         if data is None:
+            logger.warning("No readable JSON in the summary: saved without title, tags or places")
             return SummaryResult(summary=summary)
         return SummaryResult(
             summary=summary,
@@ -254,12 +307,15 @@ mentioned_sources:
             review_questions=data.get("review_questions", []),
             key_concepts=data.get("key_concepts", []),
             mentioned_sources=data.get("mentioned_sources") or [],
+            places=data.get("places") or [],
             title=(data.get("title") or "").strip() or None,
         )
 
     def summarize(self, scraped: ScrapedContent, user_notes: str | None = None) -> SummaryResult:
         if scraped.content_type == "youtube":
             prompt_template = self.YOUTUBE_PROMPT
+        elif scraped.content_type == "instagram":
+            prompt_template = self.REEL_PROMPT
         else:
             prompt_template = self.ARTICLE_PROMPT
 

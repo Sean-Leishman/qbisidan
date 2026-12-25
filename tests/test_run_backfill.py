@@ -165,3 +165,38 @@ class TestResultUrlStamping:
         )
         result = p.run_backfill(source="instagram:saved")
         assert result.url == "instagram:saved"
+
+
+class TestWatchLater:
+    def make(self, message="Crawl done for WL: 2 new", success=True, url="https://youtube.com/playlist?list=PLx"):
+        p = Processor.__new__(Processor)
+        flags = {}
+        p.config = SimpleNamespace(youtube=SimpleNamespace(watch_later_url=url),
+                                   telegram=SimpleNamespace(allowed_chat_ids=[7]))
+        p.telegram = MagicMock(get_flag=flags.get, set_flag=flags.__setitem__)
+        p.run_backfill = MagicMock(return_value=ProcessingResult(
+            url=None, success=success, message=message if success else None, error=None if success else "boom"))
+        return p
+
+    def test_runs_once_an_hour_keeping_everything_and_reports_new_notes(self):
+        p = self.make()
+        p._maybe_watch_later()
+        p._maybe_watch_later()
+        p.run_backfill.assert_called_once_with("https://youtube.com/playlist?list=PLx", topic="", write_index=False)
+        p.telegram.send_notification.assert_called_once()
+
+    def test_quiet_when_nothing_new_or_unconfigured(self):
+        p = self.make(message="Nothing new in WL — all items already handled.")
+        p._maybe_watch_later()
+        p.telegram.send_notification.assert_not_called()
+        off = self.make(url=None)
+        off._maybe_watch_later()
+        off.run_backfill.assert_not_called()
+
+    def test_failure_reported_once_a_day(self):
+        p = self.make(success=False)
+        p._maybe_watch_later()
+        p.telegram.set_flag("watch_later_hour", None)  # next hour
+        p._maybe_watch_later()
+        assert p.run_backfill.call_count == 2
+        p.telegram.send_notification.assert_called_once()

@@ -1,0 +1,14 @@
+# Build context for homelab/qbisidan/Containerfile: the image builds its own venv.
+# A host .venv copied in points at host-only Python and breaks every run.
+.venv/
+venv/
+.git/
+.env
+*.env
+data/
+out/
+.cache/
+.vault
+*.log
+__pycache__/
+.claude/

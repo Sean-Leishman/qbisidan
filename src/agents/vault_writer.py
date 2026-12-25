@@ -1,12 +1,14 @@
 """Vault file writer — daily notes, trackers, fleeting notes, events, questions."""
+import json
 import logging
 import re
 import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from .. import redrill, todos
-from ..digest import DIGESTS_FOLDER
+from .. import morning, reading, redrill, todos
+from ..digest import DIGESTS_FOLDER, split_frontmatter
+from ..places import Place, km, links
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +118,17 @@ cssclasses:
             path.write_text(new, encoding="utf-8")
             logger.info(f"Updated tracker {todos.TRACKERS[code]}")
         return result
+
+    def set_status(self, path: Path, status: str) -> None:
+        """Change a source note's status tag, e.g. #Inbox to #Done. Nothing else in the note moves."""
+        text = path.read_text(encoding="utf-8")
+        path.write_text(reading.STATUS.sub(rf"\g<1>{status}", text, count=1), encoding="utf-8")
+        logger.info(f"{status}: {path.name}")
+
+    def write_today(self, content: str) -> None:
+        path = self.vault_path / morning.PAGE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
 
     # ── Re-drills ──────────────────────────────────────────────────────────────
 
@@ -463,13 +476,47 @@ cssclasses:
             logger.info(f"Created source note: {path}")
 
         if referenced_by:
-            content = path.read_text(encoding="utf-8")
-            link_line = f"- [[{referenced_by}]]"
-            if link_line not in content.splitlines():
-                content = content.rstrip("\n") + f"\n{link_line}\n"
-                path.write_text(content, encoding="utf-8")
-                logger.info(f"Linked {referenced_by!r} -> {path}")
+            self._link_back(path, referenced_by)
+        return path
 
+    def _link_back(self, path: Path, referenced_by: str) -> None:
+        """Add a line under '## Referenced by', which must be the note's last section."""
+        content = path.read_text(encoding="utf-8")
+        link_line = f"- [[{referenced_by}]]"
+        if link_line not in content.splitlines():
+            content = content.rstrip("\n") + f"\n{link_line}\n"
+            path.write_text(content, encoding="utf-8")
+            logger.info(f"Linked {referenced_by!r} -> {path}")
+
+    PLACES_FOLDER = "02 Sources/Places"
+
+    def ensure_place_note(self, place: Place, referenced_by: str | None = None) -> Path:
+        """The note for a place to go to; `08 Trackers/Places.base` lists and maps them.
+        An existing note is the user's: it only gains a link back."""
+        folder = self.vault_path / self.PLACES_FOLDER
+        path = folder / (_sanitize_filename(place.venue) + ".md")
+        if path.exists() and place.point and (place.area or place.city):
+            there = split_frontmatter(path.read_text(encoding="utf-8"))[0].get("coordinates")
+            if there and km(place.point, (float(there[1]), float(there[0]))) > 0.3:
+                # Another pub of the same name, or another branch.
+                path = folder / (_sanitize_filename(f"{place.venue}, {place.area or place.city}") + ".md")
+
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            quoted = lambda text: json.dumps(text, ensure_ascii=False)  # any caption text is then valid YAML
+            lines = ["---", f"title: {quoted(place.venue)}", "type: place", f"category: {place.category}"]
+            lines += [f"{name}: {quoted(value)}" for name, value in
+                      (("area", place.area), ("city", place.city), ("why", place.why)) if value]
+            if place.point:  # latitude first, as text: the format Obsidian's map view reads
+                lines += ["coordinates:", f'  - "{place.point[1]}"', f'  - "{place.point[0]}"']
+            maps = " \u00b7 ".join(f"[{app.capitalize()}]({url})" for app, url in links(place).items())
+            lines += ["been: false", f"created: {date.today().isoformat()}", "tags:", "  - place", "---", "",
+                      f"# {place.venue}", "", maps, "", "## Notes", "", "## Referenced by", ""]
+            path.write_text("\n".join(lines), encoding="utf-8")
+            logger.info(f"Created place note: {path}")
+
+        if referenced_by:
+            self._link_back(path, referenced_by)
         return path
 
     # ── Channel crawls ─────────────────────────────────────────────────────────

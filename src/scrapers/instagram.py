@@ -30,8 +30,8 @@ from .base import BaseScraper, ScrapedContent
 logger = logging.getLogger(__name__)
 
 INSTAGRAM_PATTERNS = [
-    r"(?:https?://)?(?:www\.)?instagram\.com/reels?/([\w-]+)",
-    r"(?:https?://)?(?:www\.)?instagram\.com/p/([\w-]+)",
+    # Copied from a browser, a link can have the account in it: instagram.com/<account>/p/<code>/
+    r"instagram\.com/(?:(?!share/)[\w.]+/)?(?:reels?|p)/([\w-]+)",
 ]
 
 _TRANSCRIPT_VISUAL_PROMPT = (
@@ -43,6 +43,12 @@ _TRANSCRIPT_VISUAL_PROMPT = (
     "<verbatim speech transcript, or \"(no speech)\" if there is none>\n\n"
     "VISUAL:\n"
     "<description of on-screen content>"
+)
+
+_SLIDES_PROMPT = (
+    "These are the pictures of one Instagram post, in order. For each, write \"Slide N:\", "
+    "then every piece of readable text exactly as written (names, addresses, prices, handles), "
+    "then one line saying what the picture shows. Add nothing that is not visible."
 )
 
 
@@ -92,13 +98,17 @@ class InstagramScraper(BaseScraper):
             "no_warnings": True,
             "extract_flat": False,
             "skip_download": True,
+            # A photo post has no video, which yt-dlp treats as an error. For a reel it is one.
+            "ignore_no_formats_error": "/p/" in url,
         }
         if self.cookies_file:
             ydl_opts["cookiefile"] = self.cookies_file
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
+            slides = info.get("entries") or [info]
             return {
+                "images": [s["thumbnail"] for s in slides if s.get("thumbnail") and not (s.get("formats") or s.get("duration"))],
                 "title": info.get("title") or (info.get("description") or "Untitled Reel")[:80],
                 "caption": info.get("description") or "",
                 "author": info.get("channel") or info.get("uploader"),  # channel = @handle, uploader = display name
@@ -154,19 +164,40 @@ class InstagramScraper(BaseScraper):
             )
 
         try:
-            transcript, visual = self._transcribe_video(url)
+            if metadata.get("images"):
+                transcript, visual = "", self._read_slides(metadata["images"])
+            else:
+                transcript, visual = self._transcribe_video(url)
         except Exception as e:
-            logger.warning(f"Instagram video understanding failed for {url}: {e}")
-            return self._caption_only(url, metadata, f"Gemini video call failed: {e}")
+            logger.warning(f"Instagram understanding failed for {url}: {e}")
+            return self._caption_only(url, metadata, f"Gemini call failed: {e}")
 
         sections = []
         if transcript:
             sections.append(f"## Transcript\n\n{transcript}")
         if visual:
             sections.append(f"## On-Screen\n\n{visual}")
-        content = "\n\n".join(sections) or (metadata.get("caption") or "")
+        if metadata.get("caption"):
+            # Escaped, or every caption hashtag becomes a tag in the vault.
+            caption = re.sub(r"(?<!\S)#(?=\w)", r"\#", metadata["caption"])
+            sections.append(f"## Caption\n\n{caption}")
+        content = "\n\n".join(sections)
 
         return self._build_content(url, metadata, content=content)
+
+    def _read_slides(self, image_urls: list[str]) -> str:
+        """The text on a photo post's pictures: where "10 best pubs" posts keep the names."""
+        import requests
+        from google import genai
+        from google.genai import types
+
+        pictures = []
+        for image_url in image_urls:
+            response = requests.get(image_url, timeout=30)
+            response.raise_for_status()
+            pictures.append(types.Part.from_bytes(data=response.content, mime_type="image/jpeg"))
+        client = genai.Client(api_key=self.gemini_api_key)
+        return (client.models.generate_content(model=self.video_model, contents=[*pictures, _SLIDES_PROMPT]).text or "").strip()
 
     def _download_video(self, url: str) -> str:
         """Download the reel to a temp mp4 file. Caller owns cleanup of the

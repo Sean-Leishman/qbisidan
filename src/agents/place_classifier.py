@@ -24,6 +24,7 @@ class Placement:
     venue: str | None = None  # the place's own name, if the text names one
     area: str | None = None   # neighbourhood/city to help geocoding, if stated
     why: str | None = None    # why it's worth going, taken only from the text
+    city: str | None = None   # only if stated or plain from the area
 
 
 # "other" and "unsorted" are deliberately different answers. "other" is the model deciding
@@ -51,6 +52,7 @@ For each numbered item decide:
     other     = ONLY for things not about a place at all (memes, recipes, news, products, people)
 - venue: the place's own name, or null if no specific place is named
 - area: neighbourhood, city or country if the text says one, else null
+- city: the town or city it is in, if the text says it or the area makes it plain, else null
 - why: at most 12 words on why this is worth going to, taken ONLY from the text -- a dish,
   a drink, a vibe, a tip such as "book ahead". null if the text gives no reason. Never add
   anything the text does not say: no reviews, no reputation, nothing you know from elsewhere.
@@ -67,7 +69,7 @@ Items:
 {items}
 
 Answer with ONLY a JSON array, one object per item, in order:
-[{{"i": 0, "category": "food", "venue": "Bao Soho", "area": "Soho, London", "why": "open till 10pm"}}, ...]"""
+[{{"i": 0, "category": "food", "venue": "Bao Soho", "area": "Soho, London", "city": "London", "why": "open till 10pm"}}, ...]"""
 
     def classify(self, texts: list[str]) -> list[Placement]:
         """One Placement per text, in order. Failures come back UNSORTED, never dropped."""
@@ -103,7 +105,7 @@ Answer with ONLY a JSON array, one object per item, in order:
             if category not in CATEGORIES:
                 continue  # an invented category is a failure for that item, so it stays unsorted
             unsorted[i] = Placement(category, _name(row.get("venue")), _name(row.get("area")),
-                                    _why(row.get("why")))
+                                    _why(row.get("why")), _name(row.get("city")))
         return unsorted
 
 

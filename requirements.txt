@@ -6,3 +6,4 @@ beautifulsoup4>=4.12.0
 requests>=2.31.0
 pyyaml>=6.0
 python-dateutil>=2.8.0
+pymupdf4llm>=2.2

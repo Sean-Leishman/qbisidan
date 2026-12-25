@@ -1,1 +1,1 @@
-/home/seanleishman/Projects/Nordorn/07 Projects/obsidian_helper/PLAN.md
+/home/leishmas/Projects/Nordorn/07 Projects/obsidian_helper/PLAN.md

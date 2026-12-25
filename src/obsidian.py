@@ -72,13 +72,17 @@ class ObsidianNoteGenerator:
     def generate_note(
         self,
         scraped: ScrapedContent,
-        summary: SummaryResult,
+        summary: SummaryResult | None,
         user_notes: str | None = None,
         related_links: list[str] | None = None,
         resolved_tags: list[str] | None = None,
         resolved_sources: list[str] | None = None,
+        status: str = "#Inbox",
     ) -> str:
-        """Generate the markdown content for an Obsidian note."""
+        """Generate the markdown content for an Obsidian note.
+
+        summary=None writes a read-later note: no AI sections, just the full text.
+        """
         now = datetime.now()
         tag = "videos" if scraped.content_type == "youtube" else "articles"
 
@@ -115,7 +119,7 @@ class ObsidianNoteGenerator:
 > **Published:** {self._format_datetime_iso(scraped.published) if scraped.published else ""}
 > **Source:** {scraped.url}
 > **Origin:**
-> **Status:** #Inbox
+> **Status:** {status}
 > **Tags:** {tags_line}"""
 
         # Build content sections
@@ -124,9 +128,59 @@ class ObsidianNoteGenerator:
             properties,
             "",
             "---",
-            "# Overview",
-            "",
         ]
+        if summary is not None:
+            content_parts += self._summary_parts(summary, related_links, resolved_sources)
+
+        # Add Notes section
+        content_parts.append("")
+        content_parts.append("## Notes")
+
+        # Add user notes if provided
+        if user_notes:
+            content_parts.append(f"> [!tip] My Notes")
+            content_parts.append(f"> {user_notes}")
+            content_parts.append("")
+
+        content_parts.append("")
+        content_parts.append("---")
+
+        # Add embed for YouTube videos
+        if scraped.content_type == "youtube":
+            content_parts.append(f"![{scraped.title}]({scraped.url})")
+        elif scraped.content_type == "instagram" and scraped.extra.get("shortcode"):
+            # Obsidian's ![]() only plays YouTube and X links; Instagram needs its own embed page.
+            # The link is for reels whose owner or music keeps them from playing outside Instagram.
+            content_parts.append(
+                f'<iframe src="https://www.instagram.com/p/{scraped.extra["shortcode"]}/embed/"'
+                ' width="400" height="660" allowfullscreen></iframe>'
+                f'\n\n[Watch on Instagram](https://www.instagram.com/reel/{scraped.extra["shortcode"]}/)'
+            )
+
+        if scraped.content:
+            content_parts.append("")
+            # A reel that was read already carries its own "## Transcript" heading.
+            if not scraped.content.startswith("## Transcript"):
+                content_parts.append(
+                    "## Transcript" if scraped.content_type in ("youtube", "instagram") else "## Article"
+                )
+            if scraped.extra.get("partial_text"):
+                content_parts.append(
+                    f"> [!warning] Only {len(scraped.content)} characters came through — this may"
+                    " be a paywall teaser rather than the whole article."
+                )
+                content_parts.append("")
+            content_parts.append(scraped.content.strip())
+
+        return "\n".join(content_parts)
+
+    @staticmethod
+    def _summary_parts(
+        summary: SummaryResult,
+        related_links: list[str] | None,
+        resolved_sources: list[str] | None,
+    ) -> list[str]:
+        content_parts = ["# Overview", ""]
 
         if summary.content_truncated:
             content_parts.append(
@@ -165,35 +219,18 @@ class ObsidianNoteGenerator:
             content_parts.append("## Review Questions")
             for i, question in enumerate(summary.review_questions, 1):
                 content_parts.append(f"{i}. {question}")
-
-        # Add Notes section
-        content_parts.append("")
-        content_parts.append("## Notes")
-
-        # Add user notes if provided
-        if user_notes:
-            content_parts.append(f"> [!tip] My Notes")
-            content_parts.append(f"> {user_notes}")
-            content_parts.append("")
-
-        content_parts.append("")
-        content_parts.append("---")
-
-        # Add embed for YouTube videos
-        if scraped.content_type == "youtube":
-            content_parts.append(f"![{scraped.title}]({scraped.url})")
-
-        return "\n".join(content_parts)
+        return content_parts
 
     def save_note(
         self,
         scraped: ScrapedContent,
-        summary: SummaryResult,
+        summary: SummaryResult | None,
         user_notes: str | None = None,
         related_links: list[str] | None = None,
         folder_override: str | None = None,
         resolved_tags: list[str] | None = None,
         resolved_sources: list[str] | None = None,
+        status: str = "#Inbox",
     ) -> tuple[Path, str]:
         """Save the note to the appropriate folder in the vault.
 
@@ -215,7 +252,7 @@ class ObsidianNoteGenerator:
 
         filename = self._generate_filename(scraped)
         content = self.generate_note(
-            scraped, summary, user_notes, related_links, resolved_tags, resolved_sources
+            scraped, summary, user_notes, related_links, resolved_tags, resolved_sources, status
         )
 
         # Create full path
